@@ -115,7 +115,7 @@ pub fn render_dashboard_html(qorkv_addr: &str, sites: &[SiteConfig]) -> String {
 
     const TEMPLATE: &str = r#"<!DOCTYPE html>
 <html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QorWeb Studio v0.4.0 — Kontrol Merkezi</title>
+<title>QorWeb Studio v0.5.0 — Kontrol Merkezi</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#0b1120;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif}
 header{background:#111827;border-bottom:1px solid #1f2937;padding:16px 28px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
@@ -145,7 +145,7 @@ pre{background:#020617;border:1px solid #1e293b;border-radius:10px;padding:16px;
 .msg{margin-top:10px;font-size:13px;color:#34d399;min-height:18px}
 </style></head><body>
 <header>
-  <div class="brand">QorWeb Studio <span class="ver">v0.4.0 · Zero-Trust</span></div>
+  <div class="brand">QorWeb Studio <span class="ver">v0.5.0 · Zero-Trust</span></div>
   <div style="display:flex;gap:10px;align-items:center;font-size:13px;color:#94a3b8">
     <span>QorKV: <code style="color:#38bdf8">__QORKV_ADDR__</code></span>
     <a href="/_qorweb/metrics" style="color:#38bdf8;text-decoration:none">Prometheus /metrics</a>
@@ -204,17 +204,30 @@ pre{background:#020617;border:1px solid #1e293b;border-radius:10px;padding:16px;
 
   <section id="tab-boot" class="panel">
     <div class="card" style="margin-bottom:16px">
-      <h3 style="margin:0 0 14px">Otomatik Sunucu &amp; Güvenlik Yığını Kurulum Sihirbazı</h3>
+      <h3 style="margin:0 0 14px">Profesyonel Sunucu &amp; Güvenlik Yığını Kurulum Sihirbazı</h3>
       <form id="boot-form">
         <div class="form-grid">
-          <div><label>Sunucu Profili</label><select id="b-profile"><option value="ecommerce-high-scale">E-Ticaret Yüksek Ölçek (Nginx + ModSec OWASP + CSF + Fail2Ban + CrowdSec + Docker + Certbot + BBR)</option><option value="docker-traefik-edge">Docker + Traefik v3 Edge (HTTP/3 + Auto-SSL + QorKV + UFW + Fail2Ban + CrowdSec + BBR)</option><option value="classic-apache-php">Klasik Apache2 (Apache2 + ModSec Comodo CWAF + CSF + Fail2Ban + Certbot + BBR)</option></select></div>
+          <div><label>Web Sunucu Motoru</label><select id="b-engine"><option value="nginx">Nginx (HTTP/3 QUIC + TLS 1.3 + Brotli/Gzip)</option><option value="apache2">Apache2 (MPM Event + HTTP/2 + TLS 1.3)</option><option value="nginx+apache2">Nginx + Apache2 Hibrit (Nginx HTTP/3 → Apache2)</option><option value="traefik">Docker Traefik v3 (HTTP/3 + Otomatik SSL)</option></select></div>
+          <div><label>PHP Sürümü &amp; OPcache JIT</label><select id="b-php"><option value="8.3">PHP 8.3-FPM (Önerilen · OPcache JIT 1255)</option><option value="8.4">PHP 8.4-FPM (En Güncel · OPcache JIT)</option><option value="8.2">PHP 8.2-FPM</option><option value="8.3+8.4">Çoklu PHP (8.3 + 8.4 Birlikte)</option><option value="none">PHP Yok (Go / Node.js / Rust / Python)</option></select></div>
+          <div><label>WAF / ModSecurity</label><select id="b-waf"><option value="modsecurity-owasp">ModSecurity v3 + OWASP CRS v4</option><option value="modsecurity-comodo">ModSecurity v3 + Comodo WAF (CWAF)</option><option value="qorkv-edge-waf">QorKV Native Edge WAF (QOR.RATELIMIT)</option><option value="none">WAF Yok</option></select></div>
+          <div><label>Güvenlik Duvarı (Firewall)</label><select id="b-fw"><option value="csf">CSF (ConfigServer Firewall + LFD)</option><option value="ufw">UFW (Uncomplicated Firewall)</option><option value="nftables">nftables (Kernel Firewall)</option><option value="none">Firewall Yok</option></select></div>
+          <div><label>SSL Sağlayıcı</label><select id="b-ssl"><option value="certbot">Certbot (Let's Encrypt Otomatik Yenileme)</option><option value="acme-sh">acme.sh (ZeroSSL / Let's Encrypt)</option><option value="traefik-auto">Traefik Native Auto-SSL</option><option value="none">SSL Yok</option></select></div>
           <div><label>Ana Domain</label><input id="b-domain" value="shop.example.com"></div>
           <div><label>ACME E-Posta</label><input id="b-email" value="ops@example.com"></div>
         </div>
-        <button type="submit" class="btn">Tek Komutluk Kurulum Planı ve Dosyaları Üret</button>
+        <div class="checks">
+          <label><input type="checkbox" id="b-f2b" checked> Fail2Ban (SSH + Web Jail)</label>
+          <label><input type="checkbox" id="b-cs" checked> CrowdSec (İşbirlikçi IPS)</label>
+          <label><input type="checkbox" id="b-docker" checked> Docker Engine + Compose v2</label>
+          <label><input type="checkbox" id="b-bbr" checked> Profesyonel Optimizasyon (Kernel BBR + HTTP/3 UDP + OPcache JIT + Nginx Perf)</label>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap">
+          <button type="submit" class="btn">Kurulum Planı ve Optimize Konfigürasyonları Üret</button>
+          <button type="button" class="btn-sm" onclick="copyBoot()">Çıktıyı Kopyala</button>
+        </div>
       </form>
     </div>
-    <pre id="boot-out"># Seçtiğiniz profilin adım adım kurulum planı, sysctl BBR+QUIC ve Docker Compose çıktısı burada görünür...</pre>
+    <pre id="boot-out"># Web motoru, PHP sürümü, ModSecurity, Firewall ve optimizasyon seçeneklerinizi seçip butona tıklayın...</pre>
   </section>
 </div>
 <script>
@@ -263,10 +276,21 @@ document.getElementById('site-form').addEventListener('submit', async (e)=>{
   if(d.config_preview) document.getElementById('site-out').textContent = d.config_preview;
   if(d.ok) setTimeout(()=>location.reload(), 1200);
 });
+function copyBoot(){
+  navigator.clipboard.writeText(document.getElementById('boot-out').textContent);
+}
 document.getElementById('boot-form').addEventListener('submit', async (e)=>{
   e.preventDefault();
   const r = await fetch('/_qorweb/api/bootstrap-plan', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
-    profile: document.getElementById('b-profile').value,
+    web_engine: document.getElementById('b-engine').value,
+    php_version: document.getElementById('b-php').value,
+    waf: document.getElementById('b-waf').value,
+    firewall: document.getElementById('b-fw').value,
+    ssl: document.getElementById('b-ssl').value,
+    fail2ban: document.getElementById('b-f2b').checked,
+    crowdsec: document.getElementById('b-cs').checked,
+    docker: document.getElementById('b-docker').checked,
+    kernel_bbr_quic_tuning: document.getElementById('b-bbr').checked,
     domain: document.getElementById('b-domain').value,
     email: document.getElementById('b-email').value
   })});

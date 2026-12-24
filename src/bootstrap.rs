@@ -29,6 +29,7 @@ pub enum SslProvider {
 pub struct BootstrapSpec {
     pub profile: String,
     pub web_engine: String,
+    pub php_version: String,
     pub waf: WafProvider,
     pub firewall: FirewallProvider,
     pub fail2ban: bool,
@@ -47,6 +48,7 @@ impl BootstrapSpec {
             "docker-traefik-edge" | "traefik" => Self {
                 profile: "docker-traefik-edge".into(),
                 web_engine: "traefik".into(),
+                php_version: "none".into(),
                 waf: WafProvider::QorkvEdgeWaf,
                 firewall: FirewallProvider::Ufw,
                 fail2ban: true,
@@ -61,6 +63,7 @@ impl BootstrapSpec {
             "classic-apache-php" | "apache2" => Self {
                 profile: "classic-apache-php".into(),
                 web_engine: "apache2".into(),
+                php_version: "8.3".into(),
                 waf: WafProvider::ModsecurityComodo,
                 firewall: FirewallProvider::Csf,
                 fail2ban: true,
@@ -75,6 +78,7 @@ impl BootstrapSpec {
             _ => Self {
                 profile: "ecommerce-high-scale".into(),
                 web_engine: "nginx".into(),
+                php_version: "8.3".into(),
                 waf: WafProvider::ModsecurityOwasp,
                 firewall: FirewallProvider::Csf,
                 fail2ban: true,
@@ -88,6 +92,53 @@ impl BootstrapSpec {
             },
         }
     }
+}
+
+/// Renders `/etc/php/{ver}/fpm/conf.d/99-qorweb-opcache.ini` with hardened OPcache JIT 1255.
+pub fn render_php_opcache_ini(php_ver: &str) -> String {
+    format!(
+        r#"; Managed by QorWeb v0.5.0 — Hardened PHP {php_ver} OPcache JIT & Security Profile
+expose_php = Off
+memory_limit = 512M
+max_execution_time = 60
+upload_max_filesize = 64M
+post_max_size = 64M
+realpath_cache_size = 4096K
+realpath_cache_ttl = 600
+disable_functions = exec,passthru,shell_exec,system,proc_open,popen,show_source
+
+[opcache]
+opcache.enable = 1
+opcache.enable_cli = 0
+opcache.memory_consumption = 256
+opcache.interned_strings_buffer = 32
+opcache.max_accelerated_files = 20000
+opcache.validate_timestamps = 1
+opcache.revalidate_freq = 2
+opcache.jit = 1255
+opcache.jit_buffer_size = 128M
+"#
+    )
+}
+
+/// Renders `/etc/nginx/conf.d/99-qorweb-perf.conf` for HTTP/3 QUIC, worker epoll, open_file_cache & gzip.
+pub fn render_nginx_perf_conf() -> &'static str {
+    r#"# Managed by QorWeb v0.5.0 — High-Scale Nginx Performance & Hardening
+server_tokens off;
+keepalive_timeout 30;
+keepalive_requests 10000;
+sendfile on;
+tcp_nopush on;
+tcp_nodelay on;
+open_file_cache max=10000 inactive=30s;
+open_file_cache_valid 60s;
+open_file_cache_min_uses 2;
+gzip on;
+gzip_comp_level 5;
+gzip_min_length 512;
+gzip_vary on;
+gzip_types text/plain text/css application/json application/javascript text/xml application/xml image/svg+xml;
+"#
 }
 
 /// Renders `/etc/sysctl.d/99-qorweb-net.conf` for high-throughput HTTP/3 (QUIC) + TCP BBR.
@@ -199,8 +250,47 @@ pub fn build_bootstrap_plan(spec: &BootstrapSpec) -> Vec<StackStep> {
         });
     }
 
+    // 2.5 PHP-FPM + OPcache JIT installation (Ondrej PPA on Ubuntu/Debian)
+    let php_v = spec.php_version.trim().to_ascii_lowercase();
+    if !php_v.is_empty() && php_v != "none" {
+        let versions: Vec<&str> = if php_v == "8.3+8.4" || php_v == "multi" {
+            vec!["8.3", "8.4"]
+        } else {
+            vec![php_v.as_str()]
+        };
+        let mut pkgs = Vec::new();
+        for v in &versions {
+            pkgs.push(format!(
+                "php{v}-fpm php{v}-cli php{v}-mysql php{v}-mbstring php{v}-xml php{v}-curl php{v}-zip php{v}-gd php{v}-bcmath php{v}-intl php{v}-opcache"
+            ));
+        }
+        steps.push(StackStep {
+            component: format!("php-{php_v}-fpm"),
+            description: format!("Install PHP {php_v} FPM + production extensions & enable OPcache JIT 1255"),
+            command: format!(
+                "apt-get install -y software-properties-common && add-apt-repository -y ppa:ondrej/php && apt-get update && apt-get install -y {}",
+                pkgs.join(" ")
+            ),
+        });
+    }
+
     // 3. Base Web + WAF + Firewall + Fail2Ban (unless pure Traefik Docker mode)
-    if !spec.traefik {
+    if spec.web_engine.eq_ignore_ascii_case("nginx+apache2") {
+        let base_ng = SecurityStackSpec {
+            web_engine: "nginx".into(),
+            waf: spec.waf,
+            firewall: spec.firewall,
+            fail2ban: spec.fail2ban,
+            http3_udp_443: true,
+            auto_ssl_acme: matches!(spec.ssl, SslProvider::Certbot | SslProvider::AcmeSh),
+        };
+        steps.extend(build_debian_stack_plan(&base_ng));
+        steps.push(StackStep {
+            component: "apache2-backend".into(),
+            description: "Install Apache2 MPM Event backend behind Nginx HTTP/3 reverse proxy (127.0.0.1:8080)".into(),
+            command: "apt-get install -y apache2 && a2dismod mpm_prefork 2>/dev/null || true; a2enmod mpm_event headers rewrite proxy_fcgi setenvif".into(),
+        });
+    } else if !spec.traefik {
         let base = SecurityStackSpec {
             web_engine: spec.web_engine.clone(),
             waf: spec.waf,

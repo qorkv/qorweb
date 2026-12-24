@@ -9,12 +9,13 @@
 //! 4. Edge Rate Limit via QorKV `QOR.RATELIMIT` (HTTP 429)
 //! 5. Zero-PHP FPC HIT from QorKV + Multi-Backend Round-Robin Load Balancer & Circuit Breaker on MISS
 
-use crate::bootstrap::{self, BootstrapSpec};
+use crate::bootstrap::{self, BootstrapSpec, SslProvider};
 use crate::config::{BackendEngine, QorWebConfig, SiteConfig};
 use crate::generator;
 use crate::load_balancer::LoadBalancer;
 use crate::metrics::EdgeMetrics;
 use crate::qorkv_bridge::QorKvBridge;
+use crate::security_stack::{self, FirewallProvider, WafProvider};
 use crate::studio;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -523,15 +524,64 @@ async fn handle_studio_route(
 
     if method == "POST" && path == "/_qorweb/api/bootstrap-plan" {
         let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-        let profile = v
-            .get("profile")
-            .and_then(|x| x.as_str())
-            .unwrap_or("ecommerce-high-scale");
         let domain = v.get("domain").and_then(|x| x.as_str()).map(str::to_string);
         let email = v.get("email").and_then(|x| x.as_str()).map(str::to_string);
-        let spec = BootstrapSpec::from_profile(profile, domain.clone(), email.clone());
+        let web_engine = v
+            .get("web_engine")
+            .and_then(|x| x.as_str())
+            .unwrap_or("nginx")
+            .to_string();
+        let php_version = v
+            .get("php_version")
+            .and_then(|x| x.as_str())
+            .unwrap_or("8.3")
+            .to_string();
+        let waf = match v
+            .get("waf")
+            .and_then(|x| x.as_str())
+            .unwrap_or("modsecurity-owasp")
+        {
+            "modsecurity-comodo" => WafProvider::ModsecurityComodo,
+            "qorkv-edge-waf" => WafProvider::QorkvEdgeWaf,
+            "none" => WafProvider::None,
+            _ => WafProvider::ModsecurityOwasp,
+        };
+        let firewall = match v.get("firewall").and_then(|x| x.as_str()).unwrap_or("csf") {
+            "ufw" => FirewallProvider::Ufw,
+            "nftables" => FirewallProvider::Nftables,
+            "none" => FirewallProvider::None,
+            _ => FirewallProvider::Csf,
+        };
+        let ssl = match v.get("ssl").and_then(|x| x.as_str()).unwrap_or("certbot") {
+            "acme-sh" => SslProvider::AcmeSh,
+            "traefik-auto" => SslProvider::TraefikAuto,
+            "none" => SslProvider::None,
+            _ => SslProvider::Certbot,
+        };
+        let is_traefik = web_engine.eq_ignore_ascii_case("traefik");
+        let spec = BootstrapSpec {
+            profile: format!("custom-{web_engine}"),
+            web_engine: web_engine.clone(),
+            php_version: php_version.clone(),
+            waf,
+            firewall,
+            fail2ban: v.get("fail2ban").and_then(|x| x.as_bool()).unwrap_or(true),
+            crowdsec: v.get("crowdsec").and_then(|x| x.as_bool()).unwrap_or(true),
+            docker: v.get("docker").and_then(|x| x.as_bool()).unwrap_or(true) || is_traefik,
+            traefik: is_traefik,
+            ssl,
+            kernel_bbr_quic_tuning: v
+                .get("kernel_bbr_quic_tuning")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true),
+            domain: domain.clone(),
+            acme_email: email.clone(),
+        };
         let steps = bootstrap::build_bootstrap_plan(&spec);
-        let mut rendered = format!("# QorWeb Bootstrap Plan ({})\n\n", spec.profile);
+        let mut rendered = format!(
+            "# QorWeb v0.5.0 Profesyonel Kurulum Planı (Engine: {} | PHP: {} | WAF: {:?} | FW: {:?})\n\n",
+            spec.web_engine, spec.php_version, spec.waf, spec.firewall
+        );
         for (i, s) in steps.iter().enumerate() {
             rendered.push_str(&format!(
                 "[{}/{}] {} — {}\n$ {}\n\n",
@@ -542,10 +592,31 @@ async fn handle_studio_route(
                 s.command
             ));
         }
-        rendered.push_str("# /etc/sysctl.d/99-qorweb-net.conf\n");
-        rendered.push_str(bootstrap::render_kernel_sysctl());
+        if spec.kernel_bbr_quic_tuning {
+            rendered.push_str("# === /etc/sysctl.d/99-qorweb-net.conf ===\n");
+            rendered.push_str(bootstrap::render_kernel_sysctl());
+            if spec.web_engine.contains("nginx") {
+                rendered.push_str("\n# === /etc/nginx/conf.d/99-qorweb-perf.conf ===\n");
+                rendered.push_str(bootstrap::render_nginx_perf_conf());
+            }
+            if spec.php_version != "none" && !spec.php_version.is_empty() {
+                rendered.push_str(&format!(
+                    "\n# === /etc/php/{}/fpm/conf.d/99-qorweb-opcache.ini ===\n",
+                    spec.php_version
+                ));
+                rendered.push_str(&bootstrap::render_php_opcache_ini(&spec.php_version));
+            }
+        }
+        if spec.fail2ban {
+            rendered.push_str("\n# === /etc/fail2ban/jail.d/qorweb.local ===\n");
+            rendered.push_str(&security_stack::render_fail2ban_jail(
+                &spec.web_engine,
+                5,
+                "30m",
+            ));
+        }
         if spec.traefik {
-            rendered.push_str("\n# /opt/qorweb/docker-compose.yml\n");
+            rendered.push_str("\n# === /opt/qorweb/docker-compose.yml ===\n");
             rendered.push_str(&bootstrap::render_traefik_qorkv_compose(
                 domain.as_deref().unwrap_or("shop.example.com"),
                 email.as_deref().unwrap_or("ops@example.com"),
