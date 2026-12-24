@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod autopilot;
 mod bootstrap;
 mod config;
 mod database;
@@ -124,6 +125,18 @@ enum Commands {
         /// Actually execute commands on Linux root (defaults to safe dry-run)
         #[arg(long, default_value_t = false)]
         execute: bool,
+    },
+    /// "Bana Bırak" (Auto-Pilot): inspect host CPU/RAM/services and build the optimal stack automatically
+    Autopilot {
+        /// Workload hint: ecommerce, api, docker
+        #[arg(long, default_value = "ecommerce")]
+        workload: String,
+        /// Primary domain for automatic SSL
+        #[arg(long)]
+        domain: Option<String>,
+        /// ACME email for Let's Encrypt
+        #[arg(long)]
+        email: Option<String>,
     },
     /// Validate a qorweb.toml file and run a QorKV FPC + RateLimit smoke check
     VerifyConfig {
@@ -392,6 +405,34 @@ async fn main() {
                     println!("\n# /opt/qorweb/docker-compose.yml (Traefik v3 HTTP/3 + Auto-SSL + QorKV v2.1.0)");
                     println!("{}", bootstrap::render_traefik_qorkv_compose(d, e));
                 }
+            }
+        }
+        Commands::Autopilot {
+            workload,
+            domain,
+            email,
+        } => {
+            let host = autopilot::inspect_host();
+            let dec = autopilot::decide_optimal_stack(host, &workload, domain, email);
+            println!("=== QorWeb Bana Bırak (Auto-Pilot) Teşhis Raporu ===");
+            println!(
+                "Sunucu: {} | {} vCPU | {} GiB RAM | Seviye: {}",
+                dec.host.os_name, dec.host.cpu_cores, dec.host.ram_total_gb, dec.tier
+            );
+            for r in &dec.rationale {
+                println!("  • {r}");
+            }
+            println!("\n=== Otomatik Seçilen Kurulum Adımları ===");
+            let steps = bootstrap::build_bootstrap_plan(&dec.bootstrap);
+            for (i, s) in steps.iter().enumerate() {
+                println!(
+                    "[{}/{}] {} — {}",
+                    i + 1,
+                    steps.len(),
+                    s.component,
+                    s.description
+                );
+                println!("  $ {}", s.command);
             }
         }
         Commands::VerifyConfig { config } => match QorWebConfig::load(&config) {

@@ -9,6 +9,7 @@
 //! 4. Edge Rate Limit via QorKV `QOR.RATELIMIT` (HTTP 429)
 //! 5. Zero-PHP FPC HIT from QorKV + Multi-Backend Round-Robin Load Balancer & Circuit Breaker on MISS
 
+use crate::autopilot;
 use crate::bootstrap::{self, BootstrapSpec, SslProvider};
 use crate::config::{BackendEngine, QorWebConfig, SiteConfig};
 use crate::database::{self, DbEngine, DbProvisionSpec};
@@ -727,6 +728,71 @@ async fn handle_studio_route(
         };
         let rendered = database::render_db_provision_bundle(&spec);
         let payload = serde_json::json!({"ok": true, "rendered": rendered}).to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+
+    if method == "POST" && path == "/_qorweb/api/autopilot" {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let workload = v
+            .get("workload")
+            .and_then(|x| x.as_str())
+            .unwrap_or("ecommerce");
+        let domain = v.get("domain").and_then(|x| x.as_str()).map(str::to_string);
+        let email = v.get("email").and_then(|x| x.as_str()).map(str::to_string);
+        let host = autopilot::inspect_host();
+        let dec = autopilot::decide_optimal_stack(host, workload, domain.clone(), email.clone());
+        let steps = bootstrap::build_bootstrap_plan(&dec.bootstrap);
+        let mut rendered = format!(
+            "# QorWeb v0.7.0 BANA BIRAK (Auto-Pilot) Akıllı Teşhis & Kurulum Paketi\n# Sunucu: {} | {} vCPU | {} GiB RAM | Seviye: {}\n\n",
+            dec.host.os_name, dec.host.cpu_cores, dec.host.ram_total_gb, dec.tier
+        );
+        for r in &dec.rationale {
+            rendered.push_str(&format!("# ✓ {r}\n"));
+        }
+        rendered.push('\n');
+        for (i, s) in steps.iter().enumerate() {
+            rendered.push_str(&format!(
+                "[{}/{}] {} — {}\n$ {}\n\n",
+                i + 1,
+                steps.len(),
+                s.component,
+                s.description,
+                s.command
+            ));
+        }
+        rendered.push_str("# === /etc/sysctl.d/99-qorweb-net.conf ===\n");
+        rendered.push_str(bootstrap::render_kernel_sysctl());
+        if dec.bootstrap.php_version != "none" {
+            rendered.push_str(&format!(
+                "\n# === /etc/php/{}/fpm/conf.d/99-qorweb-opcache.ini ===\n",
+                dec.bootstrap.php_version
+            ));
+            rendered.push_str(&bootstrap::render_php_opcache_ini(
+                &dec.bootstrap.php_version,
+            ));
+        }
+        let db_bundle = database::render_db_provision_bundle(&DbProvisionSpec {
+            engine: dec.recommended_db,
+            db_name: "app_prod".into(),
+            db_user: "app_user".into(),
+            ram_gb: dec.recommended_db_ram_gb,
+            s3_bucket: Some("s3://qorweb-backups/db".into()),
+        });
+        rendered.push('\n');
+        rendered.push_str(&db_bundle);
+
+        let payload = serde_json::json!({
+            "ok": true,
+            "decision": dec,
+            "rendered": rendered
+        })
+        .to_string();
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             payload.len(),

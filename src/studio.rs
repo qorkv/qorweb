@@ -115,7 +115,7 @@ pub fn render_dashboard_html(qorkv_addr: &str, sites: &[SiteConfig]) -> String {
 
     const TEMPLATE: &str = r#"<!DOCTYPE html>
 <html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QorWeb Studio v0.6.0 — Kontrol Merkezi</title>
+<title>QorWeb Studio v0.7.0 — Kontrol Merkezi</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#0b1120;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif}
 header{background:#111827;border-bottom:1px solid #1f2937;padding:16px 28px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
@@ -145,7 +145,7 @@ pre{background:#020617;border:1px solid #1e293b;border-radius:10px;padding:16px;
 .msg{margin-top:10px;font-size:13px;color:#34d399;min-height:18px}
 </style></head><body>
 <header>
-  <div class="brand">QorWeb Studio <span class="ver">v0.6.0 · Zero-Trust</span></div>
+  <div class="brand">QorWeb Studio <span class="ver">v0.7.0 · Zero-Trust</span></div>
   <div style="display:flex;gap:10px;align-items:center;font-size:13px;color:#94a3b8">
     <span>QorKV: <code style="color:#38bdf8">__QORKV_ADDR__</code></span>
     <a href="/_qorweb/metrics" style="color:#38bdf8;text-decoration:none">Prometheus /metrics</a>
@@ -205,8 +205,21 @@ pre{background:#020617;border:1px solid #1e293b;border-radius:10px;padding:16px;
   </section>
 
   <section id="tab-boot" class="panel">
+    <div class="card" style="margin-bottom:16px;border-color:#0ea5e9;background:linear-gradient(135deg,#0f172a,#111827)">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px">
+        <div>
+          <h3 style="margin:0 0 6px;color:#38bdf8">✨ Bana Bırak Modu (Akıllı Sunucu Teşhisi &amp; Otomatik Kurulum)</h3>
+          <div style="font-size:13px;color:#94a3b8">Sunucunuzun CPU, RAM, OS ve mevcut servislerini anlık tarayıp en ideal Web, PHP, WAF, Firewall, DB ve BBR/QUIC yapısını otomatik seçer.</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <select id="ap-workload" style="width:auto"><option value="ecommerce">İş Yükü: E-Ticaret / Web</option><option value="api">İş Yükü: Yüksek Hızlı API</option><option value="docker">İş Yükü: Docker + Traefik</option></select>
+          <button type="button" class="btn" style="background:linear-gradient(135deg,#10b981,#0ea5e9)" onclick="runAutopilot()">✨ Sunucuyu Teşhis Et ve Bana Bırak</button>
+        </div>
+      </div>
+      <div id="ap-summary" class="msg" style="margin-top:10px;color:#38bdf8"></div>
+    </div>
     <div class="card" style="margin-bottom:16px">
-      <h3 style="margin:0 0 14px">Profesyonel Sunucu &amp; Güvenlik Yığını Kurulum Sihirbazı</h3>
+      <h3 style="margin:0 0 14px">Profesyonel Sunucu &amp; Güvenlik Yığını Kurulum Sihirbazı (Manuel İnce Ayar)</h3>
       <form id="boot-form">
         <div class="form-grid">
           <div><label>Web Sunucu Motoru</label><select id="b-engine"><option value="nginx">Nginx (HTTP/3 QUIC + TLS 1.3 + Brotli/Gzip)</option><option value="apache2">Apache2 (MPM Event + HTTP/2 + TLS 1.3)</option><option value="nginx+apache2">Nginx + Apache2 Hibrit (Nginx HTTP/3 → Apache2)</option><option value="traefik">Docker Traefik v3 (HTTP/3 + Otomatik SSL)</option></select></div>
@@ -318,6 +331,29 @@ document.getElementById('site-form').addEventListener('submit', async (e)=>{
 });
 function copyBoot(){
   navigator.clipboard.writeText(document.getElementById('boot-out').textContent);
+}
+async function runAutopilot(){
+  const sum = document.getElementById('ap-summary');
+  sum.textContent = 'Sunucu donanımı (CPU, RAM, OS, kurulu servisler) teşhis ediliyor...';
+  const r = await fetch('/_qorweb/api/autopilot', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+    workload: document.getElementById('ap-workload').value,
+    domain: document.getElementById('b-domain').value,
+    email: document.getElementById('b-email').value
+  })});
+  const d = await r.json();
+  if(!d.ok){ sum.textContent = 'Teşhis hatası'; return; }
+  const dec = d.decision;
+  sum.textContent = '✓ Teşhis: ' + dec.host.os_name + ' · ' + dec.host.cpu_cores + ' vCPU · ' + dec.host.ram_total_gb + ' GiB RAM → ' + dec.tier + ' | Otomatik seçimler form alanlarına uygulandı!';
+  document.getElementById('b-engine').value = dec.bootstrap.web_engine;
+  document.getElementById('b-php').value = dec.bootstrap.php_version;
+  document.getElementById('b-waf').value = dec.bootstrap.waf;
+  document.getElementById('b-fw').value = dec.bootstrap.firewall;
+  document.getElementById('b-ssl').value = dec.bootstrap.ssl;
+  document.getElementById('b-f2b').checked = !!dec.bootstrap.fail2ban;
+  document.getElementById('b-cs').checked = !!dec.bootstrap.crowdsec;
+  document.getElementById('b-docker').checked = !!dec.bootstrap.docker;
+  document.getElementById('b-bbr').checked = !!dec.bootstrap.kernel_bbr_quic_tuning;
+  document.getElementById('boot-out').textContent = d.rendered;
 }
 document.getElementById('boot-form').addEventListener('submit', async (e)=>{
   e.preventDefault();
