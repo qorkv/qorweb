@@ -1,14 +1,26 @@
 #![forbid(unsafe_code)]
 
-//! Lightweight, zero-unsafe async RESP2 client for QorWeb <-> QorKV native communication
-//! (Zero-PHP Full-Page Cache, `QOR.RATELIMIT` Edge WAF, and `QOR.EPOCH.BUMP` instant purge).
+//! High-throughput, zero-unsafe async RESP2 Connection Pool for QorWeb <-> QorKV.
+//!
+//! Keeps pre-authenticated persistent TCP connections pooled to eliminate per-request
+//! TCP handshake + AUTH overhead, enabling 10K+ req/sec Zero-PHP FPC & WAF checks.
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+
+const MAX_POOL_SIZE: usize = 32;
+
+struct PooledConn {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+}
 
 pub struct QorKvBridge {
     addr: String,
     auth: Option<String>,
+    pool: Mutex<Vec<PooledConn>>,
 }
 
 impl QorKvBridge {
@@ -16,28 +28,70 @@ impl QorKvBridge {
         Self {
             addr: addr.into(),
             auth,
+            pool: Mutex::new(Vec::with_capacity(MAX_POOL_SIZE)),
         }
     }
 
-    async fn send_cmd(&self, parts: &[&str]) -> Result<Option<String>, String> {
+    async fn connect_fresh(&self) -> Result<PooledConn, String> {
         let stream = TcpStream::connect(&self.addr)
             .await
             .map_err(|e| format!("QorKV connect error ({}): {e}", self.addr))?;
-        let (r, mut w) = stream.into_split();
+        let _ = stream.set_nodelay(true);
+        let (r, mut writer) = stream.into_split();
         let mut reader = BufReader::new(r);
 
         if let Some(ref auth) = self.auth {
             let auth_parts: Vec<&str> = auth.split_whitespace().collect();
             if auth_parts.len() == 2 {
-                write_resp(&mut w, &["AUTH", auth_parts[0], auth_parts[1]]).await?;
+                write_resp(&mut writer, &["AUTH", auth_parts[0], auth_parts[1]]).await?;
             } else {
-                write_resp(&mut w, &["AUTH", auth.as_str()]).await?;
+                write_resp(&mut writer, &["AUTH", auth.as_str()]).await?;
             }
             let _ = read_resp(&mut reader).await?;
         }
+        Ok(PooledConn { reader, writer })
+    }
 
-        write_resp(&mut w, parts).await?;
-        read_resp(&mut reader).await
+    async fn acquire(&self) -> Result<PooledConn, String> {
+        if let Some(conn) = self.pool.lock().await.pop() {
+            return Ok(conn);
+        }
+        self.connect_fresh().await
+    }
+
+    async fn release(&self, conn: PooledConn) {
+        let mut guard = self.pool.lock().await;
+        if guard.len() < MAX_POOL_SIZE {
+            guard.push(conn);
+        }
+    }
+
+    async fn send_cmd(&self, parts: &[&str]) -> Result<Option<String>, String> {
+        let mut conn = self.acquire().await?;
+        if write_resp(&mut conn.writer, parts).await.is_err() {
+            // Reconnect once if pooled socket was closed by server idle timeout
+            conn = self.connect_fresh().await?;
+            write_resp(&mut conn.writer, parts).await?;
+        }
+        match read_resp(&mut conn.reader).await {
+            Ok(val) => {
+                self.release(conn).await;
+                Ok(val)
+            }
+            Err(e) => {
+                // Only retry on transport error, not RESP protocol error
+                if e.starts_with("QorKV ") {
+                    let mut fresh = self.connect_fresh().await?;
+                    write_resp(&mut fresh.writer, parts).await?;
+                    let res = read_resp(&mut fresh.reader).await?;
+                    self.release(fresh).await;
+                    Ok(res)
+                } else {
+                    self.release(conn).await;
+                    Err(e)
+                }
+            }
+        }
     }
 
     pub async fn ping(&self) -> Result<bool, String> {
@@ -66,6 +120,19 @@ impl QorKvBridge {
             .await?;
         Ok(resp.as_deref().map(|s| s.starts_with('1')).unwrap_or(true))
     }
+
+    /// Cluster-wide shared IP quarantine stored in QorKV with automatic TTL expiry.
+    pub async fn quarantine_ip(&self, ip: &str, reason: &str, ttl_secs: u64) -> Result<(), String> {
+        let key = format!("qorweb:ban:{ip}");
+        let ttl = ttl_secs.to_string();
+        let _ = self.send_cmd(&["SET", &key, reason, "EX", &ttl]).await?;
+        Ok(())
+    }
+
+    pub async fn is_ip_quarantined(&self, ip: &str) -> Result<bool, String> {
+        let key = format!("qorweb:ban:{ip}");
+        Ok(self.send_cmd(&["GET", &key]).await?.is_some())
+    }
 }
 
 async fn write_resp<W: AsyncWriteExt + Unpin>(w: &mut W, parts: &[&str]) -> Result<(), String> {
@@ -88,7 +155,7 @@ async fn read_resp<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result<Option<
         .await
         .map_err(|e| format!("QorKV read error: {e}"))?;
     if n == 0 {
-        return Ok(None);
+        return Err("QorKV EOF".into());
     }
     let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
     if let Some(rest) = trimmed.strip_prefix('+') {

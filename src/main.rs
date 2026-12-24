@@ -3,6 +3,8 @@
 mod bootstrap;
 mod config;
 mod generator;
+mod load_balancer;
+mod metrics;
 mod proxy;
 mod qorkv_bridge;
 mod security_stack;
