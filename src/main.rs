@@ -8,6 +8,7 @@ mod metrics;
 mod proxy;
 mod qorkv_bridge;
 mod security_stack;
+mod studio;
 
 use bootstrap::BootstrapSpec;
 use clap::{Parser, Subcommand};

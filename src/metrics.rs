@@ -60,39 +60,4 @@ impl EdgeMetrics {
             self.upstream_errors.load(Ordering::Relaxed),
         )
     }
-
-    pub fn render_studio_html(&self, qorkv_addr: &str) -> String {
-        let reqs = self.requests_total.load(Ordering::Relaxed);
-        let hits = self.fpc_hits.load(Ordering::Relaxed);
-        let misses = self.fpc_misses.load(Ordering::Relaxed);
-        let waf = self.waf_blocked.load(Ordering::Relaxed);
-        let rl = self.rate_limited.load(Ordering::Relaxed);
-        let bans = self.ip_quarantined.load(Ordering::Relaxed);
-        let ratio = self.hit_ratio_pct();
-        format!(
-            r#"<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>QorWeb Studio</title>
-<style>
-body{{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:32px}}
-h1{{margin:0 0 8px;font-size:24px;color:#38bdf8}}
-.sub{{color:#94a3b8;margin-bottom:24px;font-size:14px}}
-.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;max-width:1080px}}
-.card{{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:18px}}
-.lbl{{font-size:12px;text-transform:uppercase;color:#94a3b8;letter-spacing:.05em}}
-.val{{font-size:28px;font-weight:700;margin-top:6px;color:#f8fafc}}
-.ok{{color:#34d399}}.warn{{color:#fbbf24}}.err{{color:#f87171}}
-</style></head><body>
-<h1>QorWeb Studio v0.3.0</h1>
-<div class="sub">QorKV Edge Bridge: <code>{qorkv_addr}</code> · Prometheus: <a href="/_qorweb/metrics" style="color:#38bdf8">/_qorweb/metrics</a></div>
-<div class="grid">
-  <div class="card"><div class="lbl">Total Requests</div><div class="val">{reqs}</div></div>
-  <div class="card"><div class="lbl">FPC Hit Ratio</div><div class="val ok">{ratio:.1}%</div></div>
-  <div class="card"><div class="lbl">QorKV FPC HITs</div><div class="val ok">{hits}</div></div>
-  <div class="card"><div class="lbl">Origin MISSes</div><div class="val">{misses}</div></div>
-  <div class="card"><div class="lbl">WAF Blocked (403)</div><div class="val err">{waf}</div></div>
-  <div class="card"><div class="lbl">Rate Limited (429)</div><div class="val warn">{rl}</div></div>
-  <div class="card"><div class="lbl">IPs Quarantined</div><div class="val err">{bans}</div></div>
-</div></body></html>"#
-        )
-    }
 }

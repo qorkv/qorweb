@@ -9,17 +9,22 @@
 //! 4. Edge Rate Limit via QorKV `QOR.RATELIMIT` (HTTP 429)
 //! 5. Zero-PHP FPC HIT from QorKV + Multi-Backend Round-Robin Load Balancer & Circuit Breaker on MISS
 
-use crate::config::QorWebConfig;
+use crate::bootstrap::{self, BootstrapSpec};
+use crate::config::{BackendEngine, QorWebConfig, SiteConfig};
+use crate::generator;
 use crate::load_balancer::LoadBalancer;
 use crate::metrics::EdgeMetrics;
 use crate::qorkv_bridge::QorKvBridge;
+use crate::studio;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::RwLock;
 
 struct EdgeState {
     cfg: QorWebConfig,
+    sites: RwLock<Vec<SiteConfig>>,
     bridge: QorKvBridge,
     metrics: EdgeMetrics,
     lb: LoadBalancer,
@@ -56,8 +61,10 @@ pub async fn run_edge_proxy(cfg: QorWebConfig) -> Result<(), String> {
     );
 
     let bridge = QorKvBridge::new(&cfg.qorkv_addr, cfg.qorkv_auth.clone());
+    let initial_sites = cfg.sites.clone();
     let state = Arc::new(EdgeState {
         cfg,
+        sites: RwLock::new(initial_sites),
         bridge,
         metrics: EdgeMetrics::default(),
         lb: LoadBalancer::new(upstream_addrs),
@@ -98,43 +105,13 @@ async fn handle_connection(
     let method = parts.next().unwrap_or("GET");
     let path = parts.next().unwrap_or("/");
 
-    // Internal control endpoints (health, Prometheus metrics, embedded Studio UI)
-    if method == "GET" && path == "/_qorweb/health" {
-        let body = r#"{"ok":true,"service":"qorweb","version":"0.3.0"}"#;
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = client.write_all(resp.as_bytes()).await;
-        return Ok(());
-    }
-    if method == "GET" && path == "/_qorweb/metrics" {
-        let body = st.metrics.render_prometheus();
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = client.write_all(resp.as_bytes()).await;
-        return Ok(());
-    }
-    if method == "GET" && (path == "/_qorweb/ui" || path == "/_qorweb/ui/") {
-        let body = st.metrics.render_studio_html(&st.cfg.qorkv_addr);
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = client.write_all(resp.as_bytes()).await;
-        return Ok(());
-    }
-
-    st.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-
+    // Parse request headers & body early for Zero-Trust Studio & Edge routing
     let mut host = String::new();
     let mut origin_header = String::new();
     let mut client_ip = peer_ip;
+    let mut auth_header = String::new();
+    let mut admin_token_hdr = String::new();
+    let mut cookie_header = String::new();
     let mut has_session_cookie = false;
 
     for line in req_str.lines().skip(1) {
@@ -148,7 +125,10 @@ async fn handle_connection(
                 "host" => host = val.to_ascii_lowercase(),
                 "x-qorweb-origin" => origin_header = val.to_string(),
                 "x-real-ip" => client_ip = val.to_string(),
+                "authorization" => auth_header = val.to_string(),
+                "x-qorweb-admin-token" => admin_token_hdr = val.to_string(),
                 "cookie" => {
+                    cookie_header = val.to_string();
                     let lower = val.to_ascii_lowercase();
                     if lower.contains("session")
                         || lower.contains("phpsessid")
@@ -161,6 +141,38 @@ async fn handle_connection(
             }
         }
     }
+
+    let req_body = find_header_end(&req_buf)
+        .map(|idx| String::from_utf8_lossy(&req_buf[idx + 4..]).to_string())
+        .unwrap_or_default();
+
+    // Internal control endpoints (health, Zero-Trust Studio UI, Admin API, Prometheus metrics)
+    if method == "GET" && path == "/_qorweb/health" {
+        let body = r#"{"ok":true,"service":"qorweb","version":"0.4.0"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+
+    if path.starts_with("/_qorweb/") {
+        return handle_studio_route(
+            &mut client,
+            method,
+            path,
+            &req_body,
+            &auth_header,
+            &admin_token_hdr,
+            &cookie_header,
+            &st,
+        )
+        .await;
+    }
+
+    st.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
 
     // 0. Cluster-wide IP Quarantine check in QorKV
     if let Ok(true) = st.bridge.is_ip_quarantined(&client_ip).await {
@@ -305,6 +317,254 @@ async fn handle_connection(
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_studio_route(
+    client: &mut TcpStream,
+    method: &str,
+    path: &str,
+    body: &str,
+    auth_header: &str,
+    admin_token_hdr: &str,
+    cookie_header: &str,
+    st: &EdgeState,
+) -> Result<(), String> {
+    let authed = studio::is_authorized(
+        st.cfg.admin_token.as_deref(),
+        auth_header,
+        admin_token_hdr,
+        cookie_header,
+    );
+
+    if method == "POST" && path == "/_qorweb/api/login" {
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let tok = parsed.get("token").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(expected) = st.cfg.admin_token.as_deref() {
+            if studio::ct_eq(tok.trim(), expected.trim()) {
+                let res = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nSet-Cookie: qorweb_admin={}; HttpOnly; SameSite=Strict; Path=/_qorweb\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    expected.trim(),
+                    res.len(),
+                    res
+                );
+                let _ = client.write_all(resp.as_bytes()).await;
+                return Ok(());
+            }
+        }
+        let res = r#"{"ok":false,"error":"unauthorized"}"#;
+        let resp = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            res.len(),
+            res
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+
+    if method == "POST" && path == "/_qorweb/api/logout" {
+        let res = r#"{"ok":true}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: qorweb_admin=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/_qorweb\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            res.len(),
+            res
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+
+    if method == "GET" && (path == "/_qorweb/ui" || path == "/_qorweb/ui/") {
+        let html = if authed {
+            let sites = st.sites.read().await;
+            studio::render_dashboard_html(&st.cfg.qorkv_addr, &sites)
+        } else {
+            studio::render_login_html().to_string()
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            html.len(),
+            html
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+
+    // All remaining /_qorweb/* endpoints (metrics & admin APIs) strictly require Zero-Trust auth!
+    if !authed {
+        let res = r#"{"ok":false,"error":"unauthorized","message":"Valid admin_token required"}"#;
+        let resp = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            res.len(),
+            res
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+
+    if method == "GET" && path == "/_qorweb/metrics" {
+        let out = st.metrics.render_prometheus();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            out.len(),
+            out
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+
+    if method == "GET" && path == "/_qorweb/api/status" {
+        let sites = st.sites.read().await;
+        let payload = serde_json::json!({
+            "ok": true,
+            "qorkv": st.cfg.qorkv_addr,
+            "sites_count": sites.len(),
+            "metrics": {
+                "requests_total": st.metrics.requests_total.load(Ordering::Relaxed),
+                "fpc_hits": st.metrics.fpc_hits.load(Ordering::Relaxed),
+                "fpc_misses": st.metrics.fpc_misses.load(Ordering::Relaxed),
+                "hit_ratio_pct": st.metrics.hit_ratio_pct(),
+                "waf_blocked": st.metrics.waf_blocked.load(Ordering::Relaxed),
+                "rate_limited": st.metrics.rate_limited.load(Ordering::Relaxed),
+                "ip_quarantined": st.metrics.ip_quarantined.load(Ordering::Relaxed),
+            }
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+
+    if method == "POST" && path == "/_qorweb/api/sites" {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let domain = v
+            .get("domain")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let engine = v.get("engine").and_then(|x| x.as_str()).unwrap_or("nginx");
+        let upstream = v
+            .get("upstream")
+            .and_then(|x| x.as_str())
+            .unwrap_or("http://127.0.0.1:8080")
+            .trim()
+            .to_string();
+        let email = v
+            .get("email")
+            .and_then(|x| x.as_str())
+            .unwrap_or("ops@example.com");
+        if domain.is_empty() || domain.contains(' ') {
+            let err = r#"{"ok":false,"error":"invalid_domain"}"#;
+            let resp = format!("HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", err.len(), err);
+            let _ = client.write_all(resp.as_bytes()).await;
+            return Ok(());
+        }
+        let eng = match engine {
+            "apache2" => BackendEngine::Apache2,
+            "traefik" => BackendEngine::EdgeProxy,
+            _ => BackendEngine::Nginx,
+        };
+        let site = SiteConfig {
+            domain: domain.clone(),
+            aliases: vec![format!("www.{domain}")],
+            backend_engine: eng,
+            upstream,
+            document_root: Some(format!("/var/www/{domain}/public")),
+            http3: v.get("http3").and_then(|x| x.as_bool()).unwrap_or(true),
+            auto_ssl: v.get("auto_ssl").and_then(|x| x.as_bool()).unwrap_or(true),
+            qorkv_fpc: v.get("qorkv_fpc").and_then(|x| x.as_bool()).unwrap_or(true),
+            waf_headers: v
+                .get("waf_headers")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true),
+            tenant_prefix: Some(format!("{domain}:")),
+        };
+        let preview = match engine {
+            "apache2" => generator::render_apache2_vhost(&site, &st.cfg.listen_addr),
+            "traefik" => bootstrap::render_traefik_qorkv_compose(&domain, email),
+            _ => generator::render_nginx_vhost(&site, &st.cfg.listen_addr),
+        };
+        st.sites.write().await.push(site);
+        let payload = serde_json::json!({"ok": true, "domain": domain, "config_preview": preview})
+            .to_string();
+        let resp = format!(
+            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+
+    if method == "POST" && path == "/_qorweb/api/purge" {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let tenant = v
+            .get("tenant")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim();
+        let payload = match st.bridge.epoch_bump(tenant).await {
+            Ok(ep) => serde_json::json!({"ok": true, "tenant": tenant, "epoch": ep.unwrap_or_else(|| "1".into())}).to_string(),
+            Err(e) => serde_json::json!({"ok": false, "error": e}).to_string(),
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+
+    if method == "POST" && path == "/_qorweb/api/bootstrap-plan" {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let profile = v
+            .get("profile")
+            .and_then(|x| x.as_str())
+            .unwrap_or("ecommerce-high-scale");
+        let domain = v.get("domain").and_then(|x| x.as_str()).map(str::to_string);
+        let email = v.get("email").and_then(|x| x.as_str()).map(str::to_string);
+        let spec = BootstrapSpec::from_profile(profile, domain.clone(), email.clone());
+        let steps = bootstrap::build_bootstrap_plan(&spec);
+        let mut rendered = format!("# QorWeb Bootstrap Plan ({})\n\n", spec.profile);
+        for (i, s) in steps.iter().enumerate() {
+            rendered.push_str(&format!(
+                "[{}/{}] {} — {}\n$ {}\n\n",
+                i + 1,
+                steps.len(),
+                s.component,
+                s.description,
+                s.command
+            ));
+        }
+        rendered.push_str("# /etc/sysctl.d/99-qorweb-net.conf\n");
+        rendered.push_str(bootstrap::render_kernel_sysctl());
+        if spec.traefik {
+            rendered.push_str("\n# /opt/qorweb/docker-compose.yml\n");
+            rendered.push_str(&bootstrap::render_traefik_qorkv_compose(
+                domain.as_deref().unwrap_or("shop.example.com"),
+                email.as_deref().unwrap_or("ops@example.com"),
+            ));
+        }
+        let payload = serde_json::json!({"ok": true, "rendered": rendered}).to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+
+    let nf = r#"{"ok":false,"error":"not_found"}"#;
+    let resp = format!("HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", nf.len(), nf);
+    let _ = client.write_all(resp.as_bytes()).await;
+    Ok(())
 }
 
 fn is_malicious_request(path: &str) -> bool {

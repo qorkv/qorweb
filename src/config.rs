@@ -11,6 +11,8 @@ pub struct QorWebConfig {
     pub qorkv_addr: String,
     #[serde(default)]
     pub qorkv_auth: Option<String>,
+    #[serde(default)]
+    pub admin_token: Option<String>,
     #[serde(default = "default_fpc_ttl")]
     pub fpc_ttl_seconds: u64,
     #[serde(default = "default_rate_limit")]
@@ -70,6 +72,7 @@ impl Default for QorWebConfig {
             listen_addr: default_listen(),
             qorkv_addr: default_qorkv_addr(),
             qorkv_auth: None,
+            admin_token: None,
             fpc_ttl_seconds: default_fpc_ttl(),
             rate_limit_per_min: default_rate_limit(),
             sites: Vec::new(),
