@@ -61,7 +61,19 @@ async fn handle_connection(
     if method == "GET" && path == "/_qorweb/health" {
         let body = r#"{"ok":true,"service":"qorweb"}"#;
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+
+    // 0. Built-in Edge WAF Signature Guard (path traversal, XSS, SQLi probes)
+    if is_malicious_request(path) {
+        let body = "Access Denied";
+        let resp = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nX-QorWeb-WAF: BLOCKED\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         );
@@ -128,7 +140,7 @@ async fn handle_connection(
     if cacheable {
         if let Ok(Some(cached_html)) = bridge.fpc_get(&cache_key).await {
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-QorWeb-Cache: HIT\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-QorWeb-Cache: HIT\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 cached_html.len(),
                 cached_html
             );
@@ -176,8 +188,10 @@ async fn handle_connection(
     let mut resp_buf = Vec::with_capacity(16384);
     let _ = upstream.read_to_end(&mut resp_buf).await;
 
-    // 4. Populate QorKV FPC on 200 OK HTML responses
-    if cacheable && resp_buf.starts_with(b"HTTP/1.1 200") {
+    // 4. Populate QorKV FPC on HTTP/1.0 or HTTP/1.1 200 OK HTML responses
+    let is_http_200 =
+        resp_buf.starts_with(b"HTTP/1.1 200") || resp_buf.starts_with(b"HTTP/1.0 200");
+    if cacheable && is_http_200 {
         if let Some(split_idx) = find_header_end(&resp_buf) {
             let body_slice = &resp_buf[split_idx + 4..];
             if !body_slice.is_empty() && body_slice.len() <= 2 * 1024 * 1024 {
@@ -192,6 +206,19 @@ async fn handle_connection(
 
     let _ = client.write_all(&resp_buf).await;
     Ok(())
+}
+
+fn is_malicious_request(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("..")
+        || lower.contains("%2e%2e")
+        || lower.contains("/etc/passwd")
+        || lower.contains("<script")
+        || lower.contains("%3cscript")
+        || lower.contains("union+select")
+        || lower.contains("union%20select")
+        || lower.contains('\r')
+        || lower.contains('\n')
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
