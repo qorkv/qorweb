@@ -1,0 +1,31 @@
+name: QorWeb CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Safety, Format, Clippy & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Enforce #![forbid(unsafe_code)]
+        run: |
+          for f in src/*.rs; do
+            grep -q '#!\[forbid(unsafe_code)\]' "$f" || { echo "MISSING #![forbid(unsafe_code)] in $f"; exit 1; }
+          done
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy strict lint
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run unit tests
+        run: cargo test
