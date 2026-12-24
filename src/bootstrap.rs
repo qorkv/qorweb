@@ -1,0 +1,310 @@
+#![forbid(unsafe_code)]
+
+//! Automated Linux Server Bootstrap & Kernel Tuning Engine for QorWeb.
+//!
+//! Supports selectable server profiles (`ecommerce-high-scale`, `docker-traefik-edge`,
+//! `classic-nginx-php`, `classic-apache-php`, `minimal-api`) and provisions:
+//! - Docker Engine + Docker Compose v2 (official apt repository)
+//! - Nginx (HTTP/3 QUIC) | Apache2 (HTTP/2) | Traefik v3 (Docker-native HTTP/3 + Auto-SSL)
+//! - ModSecurity v3 + OWASP CRS v4 | Comodo WAF | QorKV Edge WAF
+//! - CSF | UFW | nftables + Fail2Ban + CrowdSec (collaborative IPS)
+//! - Certbot / acme.sh SSL automation
+//! - Academic Linux kernel network tuning (TCP BBR, TFO, HTTP/3 QUIC UDP buffers)
+
+use crate::security_stack::{
+    build_debian_stack_plan, FirewallProvider, SecurityStackSpec, StackStep, WafProvider,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SslProvider {
+    Certbot,
+    AcmeSh,
+    TraefikAuto,
+    None,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootstrapSpec {
+    pub profile: String,
+    pub web_engine: String,
+    pub waf: WafProvider,
+    pub firewall: FirewallProvider,
+    pub fail2ban: bool,
+    pub crowdsec: bool,
+    pub docker: bool,
+    pub traefik: bool,
+    pub ssl: SslProvider,
+    pub kernel_bbr_quic_tuning: bool,
+    pub domain: Option<String>,
+    pub acme_email: Option<String>,
+}
+
+impl BootstrapSpec {
+    pub fn from_profile(profile: &str, domain: Option<String>, acme_email: Option<String>) -> Self {
+        match profile.to_lowercase().as_str() {
+            "docker-traefik-edge" | "traefik" => Self {
+                profile: "docker-traefik-edge".into(),
+                web_engine: "traefik".into(),
+                waf: WafProvider::QorkvEdgeWaf,
+                firewall: FirewallProvider::Ufw,
+                fail2ban: true,
+                crowdsec: true,
+                docker: true,
+                traefik: true,
+                ssl: SslProvider::TraefikAuto,
+                kernel_bbr_quic_tuning: true,
+                domain,
+                acme_email,
+            },
+            "classic-apache-php" | "apache2" => Self {
+                profile: "classic-apache-php".into(),
+                web_engine: "apache2".into(),
+                waf: WafProvider::ModsecurityComodo,
+                firewall: FirewallProvider::Csf,
+                fail2ban: true,
+                crowdsec: false,
+                docker: false,
+                traefik: false,
+                ssl: SslProvider::Certbot,
+                kernel_bbr_quic_tuning: true,
+                domain,
+                acme_email,
+            },
+            _ => Self {
+                profile: "ecommerce-high-scale".into(),
+                web_engine: "nginx".into(),
+                waf: WafProvider::ModsecurityOwasp,
+                firewall: FirewallProvider::Csf,
+                fail2ban: true,
+                crowdsec: true,
+                docker: true,
+                traefik: false,
+                ssl: SslProvider::Certbot,
+                kernel_bbr_quic_tuning: true,
+                domain,
+                acme_email,
+            },
+        }
+    }
+}
+
+/// Renders `/etc/sysctl.d/99-qorweb-net.conf` for high-throughput HTTP/3 (QUIC) + TCP BBR.
+pub fn render_kernel_sysctl() -> &'static str {
+    r#"# Managed by QorWeb — High-Scale HTTP/3 (QUIC) & TCP BBR Kernel Tuning
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_fastopen = 3
+net.core.somaxconn = 65535
+net.core.netdev_max_backlog = 16384
+# QUIC / HTTP/3 UDP socket buffer headroom (7.5 MiB)
+net.core.rmem_max = 7500000
+net.core.wmem_max = 7500000
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.ip_local_port_range = 10240 65535
+"#
+}
+
+/// Renders a production-ready Docker Compose stack for Traefik v3 (HTTP/3 + Auto ACME SSL)
+/// paired with QorKV v2.1.0 on an isolated internal bridge network.
+pub fn render_traefik_qorkv_compose(domain: &str, acme_email: &str) -> String {
+    format!(
+        r#"# Managed by QorWeb — Docker Traefik v3 (HTTP/3 + Auto-SSL) + QorKV v2.1.0
+services:
+  traefik:
+    image: traefik:v3.3
+    container_name: qorweb-traefik
+    restart: unless-stopped
+    command:
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--entrypoints.web.address=:80"
+      - "--entrypoints.web.http.redirections.entrypoint.to=websecure"
+      - "--entrypoints.web.http.redirections.entrypoint.scheme=https"
+      - "--entrypoints.websecure.address=:443"
+      - "--entrypoints.websecure.http3=true"
+      - "--certificatesresolvers.le.acme.tlschallenge=true"
+      - "--certificatesresolvers.le.acme.email={acme_email}"
+      - "--certificatesresolvers.le.acme.storage=/letsencrypt/acme.json"
+    ports:
+      - "80:80"
+      - "443:443/tcp"
+      - "443:443/udp"
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock:ro"
+      - "./letsencrypt:/letsencrypt"
+    networks:
+      - qorweb-edge
+
+  qorkv:
+    image: qorkv/qorkv:2.1.0
+    container_name: qorweb-qorkv
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6381:6381"
+      - "127.0.0.1:9121:9121"
+    volumes:
+      - "qorkv_data:/var/lib/qorkv"
+    networks:
+      - qorweb-edge
+
+  app:
+    image: nginx:alpine
+    container_name: qorweb-origin
+    restart: unless-stopped
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.site.rule=Host(`{domain}`)"
+      - "traefik.http.routers.site.entrypoints=websecure"
+      - "traefik.http.routers.site.tls.certresolver=le"
+      - "traefik.http.middlewares.sec.headers.stsSeconds=31536000"
+      - "traefik.http.middlewares.sec.headers.contentTypeNosniff=true"
+      - "traefik.http.middlewares.sec.headers.frameDeny=false"
+      - "traefik.http.routers.site.middlewares=sec@docker"
+    networks:
+      - qorweb-edge
+
+volumes:
+  qorkv_data:
+
+networks:
+  qorweb-edge:
+    driver: bridge
+"#
+    )
+}
+
+/// Generates a full end-to-end automated Linux server bootstrap plan.
+pub fn build_bootstrap_plan(spec: &BootstrapSpec) -> Vec<StackStep> {
+    let mut steps = Vec::new();
+
+    // 1. Kernel network tuning (BBR + HTTP/3 UDP buffers)
+    if spec.kernel_bbr_quic_tuning {
+        steps.push(StackStep {
+            component: "kernel-sysctl".into(),
+            description: "Enable TCP BBR, Fast Open, and 7.5 MiB HTTP/3 QUIC UDP buffers".into(),
+            command: "sysctl -p /etc/sysctl.d/99-qorweb-net.conf".into(),
+        });
+    }
+
+    // 2. Docker Engine + Compose v2
+    if spec.docker {
+        steps.push(StackStep {
+            component: "docker-engine".into(),
+            description: "Install Docker Engine & Compose v2 from official Docker repository"
+                .into(),
+            command: "curl -fsSL https://get.docker.com | sh && systemctl enable --now docker"
+                .into(),
+        });
+    }
+
+    // 3. Base Web + WAF + Firewall + Fail2Ban (unless pure Traefik Docker mode)
+    if !spec.traefik {
+        let base = SecurityStackSpec {
+            web_engine: spec.web_engine.clone(),
+            waf: spec.waf,
+            firewall: spec.firewall,
+            fail2ban: spec.fail2ban,
+            http3_udp_443: true,
+            auto_ssl_acme: matches!(spec.ssl, SslProvider::Certbot | SslProvider::AcmeSh),
+        };
+        steps.extend(build_debian_stack_plan(&base));
+    } else {
+        steps.push(StackStep {
+            component: "traefik-docker-stack".into(),
+            description: "Deploy Traefik v3 (HTTP/3 + Automatic Let's Encrypt SSL) + QorKV v2.1.0 stack".into(),
+            command: "mkdir -p /opt/qorweb/letsencrypt && touch /opt/qorweb/letsencrypt/acme.json && chmod 600 /opt/qorweb/letsencrypt/acme.json && docker compose -f /opt/qorweb/docker-compose.yml up -d".into(),
+        });
+        // Still apply firewall + fail2ban in Traefik mode
+        let fw_only = SecurityStackSpec {
+            web_engine: "nginx".into(),
+            waf: WafProvider::None,
+            firewall: spec.firewall,
+            fail2ban: spec.fail2ban,
+            http3_udp_443: true,
+            auto_ssl_acme: false,
+        };
+        for s in build_debian_stack_plan(&fw_only) {
+            if s.component != "nginx" {
+                steps.push(s);
+            }
+        }
+    }
+
+    // 4. CrowdSec Collaborative IPS
+    if spec.crowdsec {
+        steps.push(StackStep {
+            component: "crowdsec-ips".into(),
+            description: "Install CrowdSec collaborative threat intelligence & firewall bouncer".into(),
+            command: "curl -s https://install.crowdsec.net | sudo sh && apt-get install -y crowdsec crowdsec-firewall-bouncer-iptables".into(),
+        });
+    }
+
+    // 5. Direct SSL Certificate Issuance (Certbot or acme.sh) when domain + email provided
+    if let (Some(dom), Some(email)) = (spec.domain.as_deref(), spec.acme_email.as_deref()) {
+        match spec.ssl {
+            SslProvider::Certbot => {
+                steps.push(StackStep {
+                    component: "certbot-issue".into(),
+                    description: format!("Issue Let's Encrypt TLS 1.3 certificate for {dom} with auto-renewal"),
+                    command: format!(
+                        "certbot certonly --webroot -w /var/www/letsencrypt -d {dom} --email {email} --agree-tos --non-interactive"
+                    ),
+                });
+            }
+            SslProvider::AcmeSh => {
+                steps.push(StackStep {
+                    component: "acmesh-issue".into(),
+                    description: format!("Install acme.sh and issue ZeroSSL/LE certificate for {dom}"),
+                    command: format!(
+                        "curl https://get.acme.sh | sh -s email={email} && ~/.acme.sh/acme.sh --issue -d {dom} -w /var/www/letsencrypt"
+                    ),
+                });
+            }
+            SslProvider::TraefikAuto | SslProvider::None => {}
+        }
+    }
+
+    steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_docker_traefik_edge_bootstrap_plan() {
+        let spec = BootstrapSpec::from_profile(
+            "docker-traefik-edge",
+            Some("shop.example.com".into()),
+            Some("ops@example.com".into()),
+        );
+        let plan = build_bootstrap_plan(&spec);
+        let names: Vec<&str> = plan.iter().map(|s| s.component.as_str()).collect();
+        assert!(names.contains(&"kernel-sysctl"));
+        assert!(names.contains(&"docker-engine"));
+        assert!(names.contains(&"traefik-docker-stack"));
+        assert!(names.contains(&"crowdsec-ips"));
+        assert!(names.contains(&"fail2ban"));
+
+        let compose = render_traefik_qorkv_compose("shop.example.com", "ops@example.com");
+        assert!(compose.contains("entrypoints.websecure.http3=true"));
+        assert!(compose.contains("qorkv/qorkv:2.1.0"));
+        assert!(compose.contains("Host(`shop.example.com`)"));
+    }
+
+    #[test]
+    fn builds_ecommerce_high_scale_plan_with_certbot_and_bbr() {
+        let spec = BootstrapSpec::from_profile(
+            "ecommerce-high-scale",
+            Some("store.example.com".into()),
+            Some("admin@example.com".into()),
+        );
+        let plan = build_bootstrap_plan(&spec);
+        assert!(plan.iter().any(|s| s.component == "modsecurity-owasp-crs"));
+        assert!(plan.iter().any(|s| s.component == "csf-firewall"));
+        assert!(plan.iter().any(|s| s.component == "certbot-issue"));
+        assert!(render_kernel_sysctl().contains("tcp_congestion_control = bbr"));
+    }
+}

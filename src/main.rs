@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
+mod bootstrap;
 mod config;
 mod generator;
 mod proxy;
 mod qorkv_bridge;
 mod security_stack;
 
+use bootstrap::BootstrapSpec;
 use clap::{Parser, Subcommand};
 use config::{BackendEngine, QorWebConfig, SiteConfig};
 use qorkv_bridge::QorKvBridge;
@@ -97,6 +99,24 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         fail2ban: bool,
         /// Actually execute shell commands (defaults to safe dry-run)
+        #[arg(long, default_value_t = false)]
+        execute: bool,
+    },
+    /// Automated Linux server bootstrap (profiles: ecommerce-high-scale, docker-traefik-edge, classic-apache-php)
+    Bootstrap {
+        /// Server profile: ecommerce-high-scale, docker-traefik-edge, classic-apache-php
+        #[arg(long, default_value = "ecommerce-high-scale")]
+        profile: String,
+        /// Primary domain for automatic SSL (Certbot / acme.sh / Traefik)
+        #[arg(long)]
+        domain: Option<String>,
+        /// ACME email for Let's Encrypt / ZeroSSL
+        #[arg(long)]
+        email: Option<String>,
+        /// Print generated Docker Compose (Traefik v3 + QorKV) and sysctl config
+        #[arg(long, default_value_t = false)]
+        emit_files: bool,
+        /// Actually execute commands on Linux root (defaults to safe dry-run)
         #[arg(long, default_value_t = false)]
         execute: bool,
     },
@@ -315,6 +335,58 @@ async fn main() {
             }
             if !execute {
                 println!("\nDry-run complete. Re-run with --execute on Linux root to apply.");
+            }
+        }
+        Commands::Bootstrap {
+            profile,
+            domain,
+            email,
+            emit_files,
+            execute,
+        } => {
+            let spec = BootstrapSpec::from_profile(&profile, domain.clone(), email.clone());
+            let steps = bootstrap::build_bootstrap_plan(&spec);
+            println!(
+                "# QorWeb Automated Server Bootstrap (profile: {}, engine: {}, docker: {}, crowdsec: {})",
+                spec.profile, spec.web_engine, spec.docker, spec.crowdsec
+            );
+            for (i, s) in steps.iter().enumerate() {
+                println!(
+                    "[{}/{}] {} — {}",
+                    i + 1,
+                    steps.len(),
+                    s.component,
+                    s.description
+                );
+                if !execute {
+                    println!("  (dry-run) $ {}", s.command);
+                    continue;
+                }
+                let status = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(&s.command)
+                    .status();
+                match status {
+                    Ok(st) if st.success() => println!("  OK"),
+                    Ok(st) => {
+                        eprintln!("  FAILED with exit code {:?}", st.code());
+                        std::process::exit(1);
+                    }
+                    Err(e) => {
+                        eprintln!("  EXEC ERROR: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            if emit_files {
+                println!("\n# /etc/sysctl.d/99-qorweb-net.conf");
+                println!("{}", bootstrap::render_kernel_sysctl());
+                if spec.traefik {
+                    let d = domain.as_deref().unwrap_or("shop.example.com");
+                    let e = email.as_deref().unwrap_or("ops@example.com");
+                    println!("\n# /opt/qorweb/docker-compose.yml (Traefik v3 HTTP/3 + Auto-SSL + QorKV v2.1.0)");
+                    println!("{}", bootstrap::render_traefik_qorkv_compose(d, e));
+                }
             }
         }
         Commands::VerifyConfig { config } => match QorWebConfig::load(&config) {
