@@ -250,11 +250,13 @@ pub fn build_bootstrap_plan(spec: &BootstrapSpec) -> Vec<StackStep> {
         });
     }
 
-    // 2.5 PHP-FPM + OPcache JIT installation (Ondrej PPA on Ubuntu/Debian)
+    // 2.5 PHP-FPM + OPcache JIT installation (Ondrej PPA on Ubuntu/Debian; supports 8.2 / 8.3 / 8.4 / 8.5 / 8.6 & multi)
     let php_v = spec.php_version.trim().to_ascii_lowercase();
     if !php_v.is_empty() && php_v != "none" {
-        let versions: Vec<&str> = if php_v == "8.3+8.4" || php_v == "multi" {
-            vec!["8.3", "8.4"]
+        let versions: Vec<&str> = if php_v.contains('+') {
+            php_v.split('+').filter(|s| !s.is_empty()).collect()
+        } else if php_v == "multi" {
+            vec!["8.3", "8.4", "8.5"]
         } else {
             vec![php_v.as_str()]
         };
