@@ -133,6 +133,11 @@ impl QorKvBridge {
         let key = format!("qorweb:ban:{ip}");
         Ok(self.send_cmd(&["GET", &key]).await?.is_some())
     }
+
+    pub async fn unban_ip(&self, ip: &str) -> Result<bool, String> {
+        let key = format!("qorweb:ban:{ip}");
+        Ok(self.send_cmd(&["DEL", &key]).await?.as_deref() == Some("1"))
+    }
 }
 
 async fn write_resp<W: AsyncWriteExt + Unpin>(w: &mut W, parts: &[&str]) -> Result<(), String> {

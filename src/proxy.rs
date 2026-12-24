@@ -11,12 +11,14 @@
 
 use crate::bootstrap::{self, BootstrapSpec, SslProvider};
 use crate::config::{BackendEngine, QorWebConfig, SiteConfig};
+use crate::database::{self, DbEngine, DbProvisionSpec};
 use crate::generator;
 use crate::load_balancer::LoadBalancer;
 use crate::metrics::EdgeMetrics;
 use crate::qorkv_bridge::QorKvBridge;
 use crate::security_stack::{self, FirewallProvider, WafProvider};
 use crate::studio;
+use crate::waf_log::WafEventLog;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -28,6 +30,7 @@ struct EdgeState {
     sites: RwLock<Vec<SiteConfig>>,
     bridge: QorKvBridge,
     metrics: EdgeMetrics,
+    waf_log: WafEventLog,
     lb: LoadBalancer,
 }
 
@@ -57,7 +60,7 @@ pub async fn run_edge_proxy(cfg: QorWebConfig) -> Result<(), String> {
     }
 
     println!(
-        "QorWeb v0.3.0 Edge Proxy listening on http://{} (Studio: http://{}/_qorweb/ui | Metrics: http://{}/_qorweb/metrics | QorKV={})",
+        "QorWeb v0.6.0 Edge Proxy listening on http://{} (Studio: http://{}/_qorweb/ui | Metrics: http://{}/_qorweb/metrics | QorKV={})",
         cfg.listen_addr, cfg.listen_addr, cfg.listen_addr, cfg.qorkv_addr
     );
 
@@ -68,6 +71,7 @@ pub async fn run_edge_proxy(cfg: QorWebConfig) -> Result<(), String> {
         sites: RwLock::new(initial_sites),
         bridge,
         metrics: EdgeMetrics::default(),
+        waf_log: WafEventLog::default(),
         lb: LoadBalancer::new(upstream_addrs),
     });
 
@@ -178,6 +182,8 @@ async fn handle_connection(
     // 0. Cluster-wide IP Quarantine check in QorKV
     if let Ok(true) = st.bridge.is_ip_quarantined(&client_ip).await {
         st.metrics.waf_blocked.fetch_add(1, Ordering::Relaxed);
+        st.waf_log
+            .record(&client_ip, path, "IP_BANNED", "qorkv_quarantine");
         let body = "Access Denied (IP Quarantined)";
         let resp = format!(
             "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nX-QorWeb-WAF: IP_BANNED\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -191,6 +197,8 @@ async fn handle_connection(
     // 1. Built-in Edge WAF Signature Guard (blocks & auto-quarantines attacker IP in QorKV for 30m)
     if is_malicious_request(path) {
         st.metrics.waf_blocked.fetch_add(1, Ordering::Relaxed);
+        st.waf_log
+            .record(&client_ip, path, "BLOCKED", "edge_signature");
         if client_ip != "127.0.0.1" && client_ip != "::1" {
             let _ = st
                 .bridge
@@ -216,6 +224,8 @@ async fn handle_connection(
             .await
         {
             st.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+            st.waf_log
+                .record(&client_ip, path, "RATE_LIMITED", "qorkv_ratelimit_429");
             let body = "Too Many Requests";
             let resp = format!(
                 "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nRetry-After: 60\r\nX-QorWeb-WAF: RATE_LIMITED\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -622,6 +632,100 @@ async fn handle_studio_route(
                 email.as_deref().unwrap_or("ops@example.com"),
             ));
         }
+        let payload = serde_json::json!({"ok": true, "rendered": rendered}).to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+
+    if method == "GET" && path == "/_qorweb/api/waf" {
+        let events = st.waf_log.recent(50);
+        let payload = serde_json::json!({"ok": true, "events": events}).to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+
+    if method == "POST" && path == "/_qorweb/api/ban" {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let ip = v.get("ip").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let ttl = v.get("ttl_secs").and_then(|x| x.as_u64()).unwrap_or(1800);
+        let payload = if ip.is_empty() {
+            r#"{"ok":false,"error":"invalid_ip"}"#.to_string()
+        } else {
+            let _ = st.bridge.quarantine_ip(ip, "manual_admin_ban", ttl).await;
+            st.waf_log
+                .record(ip, "/_qorweb/api/ban", "MANUAL_BAN", "admin");
+            st.metrics.ip_quarantined.fetch_add(1, Ordering::Relaxed);
+            serde_json::json!({"ok": true, "ip": ip, "ttl_secs": ttl}).to_string()
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+
+    if method == "POST" && path == "/_qorweb/api/unban" {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let ip = v.get("ip").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let payload = if ip.is_empty() {
+            r#"{"ok":false,"error":"invalid_ip"}"#.to_string()
+        } else {
+            let removed = st.bridge.unban_ip(ip).await.unwrap_or(false);
+            st.waf_log
+                .record(ip, "/_qorweb/api/unban", "UNBANNED", "admin");
+            serde_json::json!({"ok": true, "ip": ip, "removed": removed}).to_string()
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+
+    if method == "POST" && path == "/_qorweb/api/db-plan" {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let engine = match v
+            .get("engine")
+            .and_then(|x| x.as_str())
+            .unwrap_or("mariadb")
+        {
+            "mysql" => DbEngine::Mysql,
+            "postgresql" | "postgres" => DbEngine::Postgresql,
+            _ => DbEngine::Mariadb,
+        };
+        let spec = DbProvisionSpec {
+            engine,
+            db_name: v
+                .get("db_name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("shop_prod")
+                .to_string(),
+            db_user: v
+                .get("db_user")
+                .and_then(|x| x.as_str())
+                .unwrap_or("shop_user")
+                .to_string(),
+            ram_gb: v.get("ram_gb").and_then(|x| x.as_u64()).unwrap_or(16) as u32,
+            s3_bucket: v
+                .get("s3_bucket")
+                .and_then(|x| x.as_str())
+                .map(str::to_string),
+        };
+        let rendered = database::render_db_provision_bundle(&spec);
         let payload = serde_json::json!({"ok": true, "rendered": rendered}).to_string();
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

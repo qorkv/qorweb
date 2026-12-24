@@ -115,7 +115,7 @@ pub fn render_dashboard_html(qorkv_addr: &str, sites: &[SiteConfig]) -> String {
 
     const TEMPLATE: &str = r#"<!DOCTYPE html>
 <html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QorWeb Studio v0.5.0 — Kontrol Merkezi</title>
+<title>QorWeb Studio v0.6.0 — Kontrol Merkezi</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#0b1120;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif}
 header{background:#111827;border-bottom:1px solid #1f2937;padding:16px 28px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
@@ -145,7 +145,7 @@ pre{background:#020617;border:1px solid #1e293b;border-radius:10px;padding:16px;
 .msg{margin-top:10px;font-size:13px;color:#34d399;min-height:18px}
 </style></head><body>
 <header>
-  <div class="brand">QorWeb Studio <span class="ver">v0.5.0 · Zero-Trust</span></div>
+  <div class="brand">QorWeb Studio <span class="ver">v0.6.0 · Zero-Trust</span></div>
   <div style="display:flex;gap:10px;align-items:center;font-size:13px;color:#94a3b8">
     <span>QorKV: <code style="color:#38bdf8">__QORKV_ADDR__</code></span>
     <a href="/_qorweb/metrics" style="color:#38bdf8;text-decoration:none">Prometheus /metrics</a>
@@ -157,6 +157,8 @@ pre{background:#020617;border:1px solid #1e293b;border-radius:10px;padding:16px;
     <button class="tab active" onclick="showTab('dash',this)">Canlı Dashboard</button>
     <button class="tab" onclick="showTab('sites',this)">Web Sitesi Ekle &amp; Yönet</button>
     <button class="tab" onclick="showTab('boot',this)">Sunucu &amp; Güvenlik Kurulum Sihirbazı</button>
+    <button class="tab" onclick="showTab('waf',this)">Canlı WAF &amp; IP Karantina</button>
+    <button class="tab" onclick="showTab('db',this)">Veritabanı &amp; S3/R2 Yedekleme</button>
   </div>
 
   <section id="tab-dash" class="panel active">
@@ -229,6 +231,44 @@ pre{background:#020617;border:1px solid #1e293b;border-radius:10px;padding:16px;
     </div>
     <pre id="boot-out"># Web motoru, PHP sürümü, ModSecurity, Firewall ve optimizasyon seçeneklerinizi seçip butona tıklayın...</pre>
   </section>
+
+  <section id="tab-waf" class="panel">
+    <div class="card" style="margin-bottom:16px">
+      <h3 style="margin:0 0 12px">Küme Genelinde IP Karantina Yönetimi (QorKV Senkronlu)</h3>
+      <div class="form-grid">
+        <div><label>IP Adresi</label><input id="w-ip" placeholder="203.0.113.55"></div>
+        <div><label>Karantina Süresi (sn)</label><input id="w-ttl" type="number" value="1800"></div>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <button class="btn" style="background:#b91c1c" onclick="banIp()">IP Karantinaya Al (Ban)</button>
+        <button class="btn" style="background:#059669" onclick="unbanIp()">Karantinayı Kaldır (Unban)</button>
+        <button class="btn-sm" onclick="refreshWaf()">Olayları Yenile</button>
+      </div>
+      <div id="waf-msg" class="msg"></div>
+    </div>
+    <div class="card">
+      <strong style="display:block;margin-bottom:10px">Son 50 WAF / Rate-Limit / Karantina Olayı</strong>
+      <table><thead><tr><th>Zaman</th><th>IP</th><th>Aksiyon</th><th>Kural</th><th>Yol</th></tr></thead>
+      <tbody id="waf-tbody"><tr><td colspan="5" style="color:#94a3b8">Yükleniyor...</td></tr></tbody></table>
+    </div>
+  </section>
+
+  <section id="tab-db" class="panel">
+    <div class="card" style="margin-bottom:16px">
+      <h3 style="margin:0 0 14px">Zero-Trust Veritabanı (MariaDB / MySQL / PostgreSQL) &amp; Şifreli S3/R2 Yedekleme</h3>
+      <form id="db-form">
+        <div class="form-grid">
+          <div><label>Veritabanı Motoru</label><select id="d-engine"><option value="mariadb">MariaDB 11 (E-Ticaret Önerilen)</option><option value="mysql">MySQL 8.4 LTS</option><option value="postgresql">PostgreSQL 17 (SCRAM-SHA-256)</option></select></div>
+          <div><label>Veritabanı Adı</label><input id="d-name" value="shop_prod" required></div>
+          <div><label>İzole Kullanıcı (127.0.0.1)</label><input id="d-user" value="shop_user" required></div>
+          <div><label>Sunucu RAM (GiB)</label><input id="d-ram" type="number" value="16" min="2" max="512"></div>
+          <div><label>S3 / Cloudflare R2 Bucket</label><input id="d-bucket" value="s3://qorweb-backups/db"></div>
+        </div>
+        <button type="submit" class="btn">Zero-Trust DB + Performans .cnf + AES-256 S3 Yedek Betiği Üret</button>
+      </form>
+    </div>
+    <pre id="db-out"># İzole veritabanı SQL, RAM'e göre InnoDB/PostgreSQL optimizasyonu ve şifreli S3/R2 yedekleme betiği burada üretilir...</pre>
+  </section>
 </div>
 <script>
 function showTab(id, btn){
@@ -297,8 +337,44 @@ document.getElementById('boot-form').addEventListener('submit', async (e)=>{
   const d = await r.json();
   document.getElementById('boot-out').textContent = d.rendered || JSON.stringify(d, null, 2);
 });
+async function refreshWaf(){
+  const r = await fetch('/_qorweb/api/waf');
+  if(!r.ok) return;
+  const d = await r.json();
+  const tb = document.getElementById('waf-tbody');
+  if(!d.events || !d.events.length){ tb.innerHTML = '<tr><td colspan="5" style="color:#94a3b8">Henüz WAF olayı yok.</td></tr>'; return; }
+  tb.innerHTML = d.events.map(ev => '<tr><td>'+new Date(ev.ts_epoch*1000).toLocaleTimeString()+'</td><td><code>'+ev.ip+'</code></td><td><span class="pill">'+ev.action+'</span></td><td>'+ev.rule+'</td><td><code>'+ev.path+'</code></td></tr>').join('');
+}
+async function banIp(){
+  const ip = document.getElementById('w-ip').value;
+  const ttl = parseInt(document.getElementById('w-ttl').value || '1800', 10);
+  const r = await fetch('/_qorweb/api/ban', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ip, ttl_secs: ttl})});
+  const d = await r.json();
+  document.getElementById('waf-msg').textContent = d.ok ? ('Karantinaya alındı: ' + ip) : ('Hata: ' + d.error);
+  refreshWaf();
+}
+async function unbanIp(){
+  const ip = document.getElementById('w-ip').value;
+  const r = await fetch('/_qorweb/api/unban', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ip})});
+  const d = await r.json();
+  document.getElementById('waf-msg').textContent = d.ok ? ('Karantina kaldırıldı: ' + ip) : ('Hata: ' + d.error);
+  refreshWaf();
+}
+document.getElementById('db-form').addEventListener('submit', async (e)=>{
+  e.preventDefault();
+  const r = await fetch('/_qorweb/api/db-plan', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+    engine: document.getElementById('d-engine').value,
+    db_name: document.getElementById('d-name').value,
+    db_user: document.getElementById('d-user').value,
+    ram_gb: parseInt(document.getElementById('d-ram').value || '16', 10),
+    s3_bucket: document.getElementById('d-bucket').value
+  })});
+  const d = await r.json();
+  document.getElementById('db-out').textContent = d.rendered || JSON.stringify(d, null, 2);
+});
 refreshMetrics();
-setInterval(refreshMetrics, 4000);
+refreshWaf();
+setInterval(()=>{refreshMetrics(); refreshWaf();}, 4000);
 </script></body></html>"#;
 
     TEMPLATE

@@ -2,6 +2,7 @@
 
 mod bootstrap;
 mod config;
+mod database;
 mod generator;
 mod load_balancer;
 mod metrics;
@@ -9,6 +10,7 @@ mod proxy;
 mod qorkv_bridge;
 mod security_stack;
 mod studio;
+mod waf_log;
 
 use bootstrap::BootstrapSpec;
 use clap::{Parser, Subcommand};
