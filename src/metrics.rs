@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct EdgeMetrics {
     pub requests_total: AtomicU64,
     pub fpc_hits: AtomicU64,
+    pub fpc_stale_hits: AtomicU64,
+    pub fpc_bg_refreshes: AtomicU64,
     pub fpc_misses: AtomicU64,
     pub waf_blocked: AtomicU64,
     pub rate_limited: AtomicU64,
@@ -36,6 +38,12 @@ impl EdgeMetrics {
              # HELP qorweb_fpc_hits_total Full-Page Cache HITs served directly from QorKV\n\
              # TYPE qorweb_fpc_hits_total counter\n\
              qorweb_fpc_hits_total {}\n\
+             # HELP qorweb_fpc_stale_hits_total Stale-While-Revalidate instant HITs served while refreshing in background\n\
+             # TYPE qorweb_fpc_stale_hits_total counter\n\
+             qorweb_fpc_stale_hits_total {}\n\
+             # HELP qorweb_fpc_bg_refreshes_total Proactive and SWR background cache refreshes completed\n\
+             # TYPE qorweb_fpc_bg_refreshes_total counter\n\
+             qorweb_fpc_bg_refreshes_total {}\n\
              # HELP qorweb_fpc_misses_total Full-Page Cache MISSes proxied to origin\n\
              # TYPE qorweb_fpc_misses_total counter\n\
              qorweb_fpc_misses_total {}\n\
@@ -53,6 +61,8 @@ impl EdgeMetrics {
              qorweb_upstream_errors_total {}\n",
             self.requests_total.load(Ordering::Relaxed),
             self.fpc_hits.load(Ordering::Relaxed),
+            self.fpc_stale_hits.load(Ordering::Relaxed),
+            self.fpc_bg_refreshes.load(Ordering::Relaxed),
             self.fpc_misses.load(Ordering::Relaxed),
             self.waf_blocked.load(Ordering::Relaxed),
             self.rate_limited.load(Ordering::Relaxed),

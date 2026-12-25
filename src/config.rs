@@ -15,6 +15,16 @@ pub struct QorWebConfig {
     pub admin_token: Option<String>,
     #[serde(default = "default_fpc_ttl")]
     pub fpc_ttl_seconds: u64,
+    #[serde(default = "default_stale_grace")]
+    pub stale_grace_seconds: u64,
+    #[serde(default = "default_true")]
+    pub guest_fpc_mode: bool,
+    #[serde(default = "default_bypass_cookies")]
+    pub bypass_cookies: Vec<String>,
+    #[serde(default = "default_auto_warm_interval")]
+    pub auto_warm_interval_secs: u64,
+    #[serde(default)]
+    pub warm_urls: Vec<String>,
     #[serde(default = "default_rate_limit")]
     pub rate_limit_per_min: u64,
     #[serde(default)]
@@ -59,6 +69,21 @@ fn default_qorkv_addr() -> String {
 fn default_fpc_ttl() -> u64 {
     300
 }
+fn default_stale_grace() -> u64 {
+    3600
+}
+fn default_auto_warm_interval() -> u64 {
+    30
+}
+fn default_bypass_cookies() -> Vec<String> {
+    vec![
+        "nlk_logged_in".into(),
+        "nlk_cart".into(),
+        "remember_web".into(),
+        "wordpress_logged_in".into(),
+        "woocommerce_items_in_cart".into(),
+    ]
+}
 fn default_rate_limit() -> u64 {
     600
 }
@@ -74,6 +99,11 @@ impl Default for QorWebConfig {
             qorkv_auth: None,
             admin_token: None,
             fpc_ttl_seconds: default_fpc_ttl(),
+            stale_grace_seconds: default_stale_grace(),
+            guest_fpc_mode: true,
+            bypass_cookies: default_bypass_cookies(),
+            auto_warm_interval_secs: default_auto_warm_interval(),
+            warm_urls: Vec::new(),
             rate_limit_per_min: default_rate_limit(),
             sites: Vec::new(),
         }

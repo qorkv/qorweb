@@ -20,11 +20,20 @@ use crate::qorkv_bridge::QorKvBridge;
 use crate::security_stack::{self, FirewallProvider, WafProvider};
 use crate::studio;
 use crate::waf_log::WafEventLog;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
+
+#[derive(Debug, Clone)]
+struct WarmEntry {
+    host: String,
+    path: String,
+    fresh_until: u64,
+}
 
 struct EdgeState {
     cfg: QorWebConfig,
@@ -33,6 +42,15 @@ struct EdgeState {
     metrics: EdgeMetrics,
     waf_log: WafEventLog,
     lb: LoadBalancer,
+    warm_registry: RwLock<HashMap<String, WarmEntry>>,
+    inflight_revalidations: Mutex<HashSet<String>>,
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub async fn run_edge_proxy(cfg: QorWebConfig) -> Result<(), String> {
@@ -61,8 +79,13 @@ pub async fn run_edge_proxy(cfg: QorWebConfig) -> Result<(), String> {
     }
 
     println!(
-        "QorWeb v0.6.0 Edge Proxy listening on http://{} (Studio: http://{}/_qorweb/ui | Metrics: http://{}/_qorweb/metrics | QorKV={})",
-        cfg.listen_addr, cfg.listen_addr, cfg.listen_addr, cfg.qorkv_addr
+        "QorWeb v0.8.0 Edge Proxy listening on http://{} (Studio: http://{}/_qorweb/ui | Metrics: http://{}/_qorweb/metrics | QorKV={} | SWR={}s | GuestFPC={})",
+        cfg.listen_addr,
+        cfg.listen_addr,
+        cfg.listen_addr,
+        cfg.qorkv_addr,
+        cfg.stale_grace_seconds,
+        cfg.guest_fpc_mode
     );
 
     let bridge = QorKvBridge::new(&cfg.qorkv_addr, cfg.qorkv_auth.clone());
@@ -74,7 +97,16 @@ pub async fn run_edge_proxy(cfg: QorWebConfig) -> Result<(), String> {
         metrics: EdgeMetrics::default(),
         waf_log: WafEventLog::default(),
         lb: LoadBalancer::new(upstream_addrs),
+        warm_registry: RwLock::new(HashMap::new()),
+        inflight_revalidations: Mutex::new(HashSet::new()),
     });
+
+    if state.cfg.auto_warm_interval_secs > 0 || !state.cfg.warm_urls.is_empty() {
+        let warmer_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            auto_warmer_loop(warmer_state).await;
+        });
+    }
 
     loop {
         let (socket, peer) = listener
@@ -136,7 +168,16 @@ async fn handle_connection(
                 "cookie" => {
                     cookie_header = val.to_string();
                     let lower = val.to_ascii_lowercase();
-                    if lower.contains("session")
+                    if st.cfg.guest_fpc_mode {
+                        if st
+                            .cfg
+                            .bypass_cookies
+                            .iter()
+                            .any(|c| !c.is_empty() && lower.contains(&c.to_ascii_lowercase()))
+                        {
+                            has_session_cookie = true;
+                        }
+                    } else if lower.contains("session")
                         || lower.contains("phpsessid")
                         || lower.contains("cart")
                     {
@@ -238,18 +279,30 @@ async fn handle_connection(
         }
     }
 
-    let cacheable = method == "GET"
-        && !has_session_cookie
-        && !path.contains("admin")
-        && !path.contains("checkout");
+    let cacheable = method == "GET" && !has_session_cookie && is_cacheable_path(path);
     let cache_key = format!("qorweb:fpc:{host}:{path}");
 
-    // 3. Zero-PHP FPC HIT from QorKV persistent pool
+    // 3. Zero-PHP FPC HIT (Fresh or Stale-While-Revalidate instant HIT)
     if cacheable {
-        if let Ok(Some(cached_html)) = st.bridge.fpc_get(&cache_key).await {
+        if let Ok(Some(cached_raw)) = st.bridge.fpc_get(&cache_key).await {
+            let (fresh_until, cached_html) = decode_fpc_envelope(&cached_raw);
+            let now = unix_now_secs();
+            let is_stale = fresh_until > 0 && now > fresh_until;
+
             st.metrics.fpc_hits.fetch_add(1, Ordering::Relaxed);
+            if is_stale {
+                st.metrics.fpc_stale_hits.fetch_add(1, Ordering::Relaxed);
+                spawn_singleflight_revalidate(
+                    Arc::clone(&st),
+                    cache_key.clone(),
+                    host.clone(),
+                    path.to_string(),
+                );
+            }
+
+            let cache_hdr = if is_stale { "STALE" } else { "HIT" };
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-QorWeb-Cache: HIT\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nX-QorWeb-Cache: {cache_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 cached_html.len(),
                 cached_html
             );
@@ -299,25 +352,27 @@ async fn handle_connection(
         }
     };
 
+    // Force HTTP/1.0 + Connection: close on upstream so keep-alive/chunked encoding
+    // never stalls read_to_end() or pollutes cached FPC HTML with chunk framing.
+    let upstream_req = build_upstream_http10_request(&req_buf);
     upstream
-        .write_all(&req_buf)
+        .write_all(&upstream_req)
         .await
         .map_err(|e| format!("upstream write error: {e}"))?;
     let mut resp_buf = Vec::with_capacity(16384);
     let _ = upstream.read_to_end(&mut resp_buf).await;
 
-    // 5. Populate QorKV FPC on HTTP/1.0 or HTTP/1.1 200 OK responses
+    // 5. Populate QorKV FPC on HTTP/1.0 or HTTP/1.1 200 OK HTML responses (with SWR grace envelope)
     let is_http_200 =
         resp_buf.starts_with(b"HTTP/1.1 200") || resp_buf.starts_with(b"HTTP/1.0 200");
     if cacheable && is_http_200 {
         if let Some(split_idx) = find_header_end(&resp_buf) {
+            let hdr_text = String::from_utf8_lossy(&resp_buf[..split_idx]).to_ascii_lowercase();
+            let is_html = hdr_text.contains("content-type: text/html");
             let body_slice = &resp_buf[split_idx + 4..];
-            if !body_slice.is_empty() && body_slice.len() <= 2 * 1024 * 1024 {
+            if is_html && !body_slice.is_empty() && body_slice.len() <= 2 * 1024 * 1024 {
                 if let Ok(body_text) = std::str::from_utf8(body_slice) {
-                    let _ = st
-                        .bridge
-                        .fpc_set(&cache_key, body_text, st.cfg.fpc_ttl_seconds)
-                        .await;
+                    store_fpc_entry(&st, &cache_key, &host, path, body_text).await;
                 }
             }
         }
@@ -325,6 +380,236 @@ async fn handle_connection(
 
     let _ = client.write_all(&resp_buf).await;
     Ok(())
+}
+
+fn is_cacheable_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let blocked_parts = [
+        "/admin",
+        "/checkout",
+        "/sepet",
+        "/odeme",
+        "/giris",
+        "/uye",
+        "/hesabim",
+        "/cart",
+        "/login",
+        "/logout",
+        "/register",
+        "/api/",
+        "/_qorweb/",
+    ];
+    if blocked_parts.iter().any(|p| lower.contains(p)) {
+        return false;
+    }
+    let clean = lower.split('?').next().unwrap_or(&lower);
+    let static_exts = [
+        ".css", ".js", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".woff", ".woff2",
+        ".ttf", ".eot", ".map", ".json", ".xml", ".txt", ".pdf", ".mp4",
+    ];
+    !static_exts.iter().any(|ext| clean.ends_with(ext))
+}
+
+fn encode_fpc_envelope(fresh_until: u64, html: &str) -> String {
+    format!("QORWEB1:{fresh_until}\n{html}")
+}
+
+fn decode_fpc_envelope(raw: &str) -> (u64, &str) {
+    if let Some(rest) = raw.strip_prefix("QORWEB1:") {
+        if let Some((ts_str, body)) = rest.split_once('\n') {
+            if let Ok(ts) = ts_str.trim().parse::<u64>() {
+                return (ts, body);
+            }
+        }
+    }
+    (0, raw)
+}
+
+async fn store_fpc_entry(st: &EdgeState, cache_key: &str, host: &str, path: &str, html: &str) {
+    let now = unix_now_secs();
+    let fresh_until = now.saturating_add(st.cfg.fpc_ttl_seconds.max(1));
+    let total_ttl = st
+        .cfg
+        .fpc_ttl_seconds
+        .max(1)
+        .saturating_add(st.cfg.stale_grace_seconds);
+    let payload = encode_fpc_envelope(fresh_until, html);
+    if st
+        .bridge
+        .fpc_set(cache_key, &payload, total_ttl)
+        .await
+        .is_ok()
+    {
+        let mut reg = st.warm_registry.write().await;
+        if reg.len() < 5000 || reg.contains_key(cache_key) {
+            reg.insert(
+                cache_key.to_string(),
+                WarmEntry {
+                    host: host.to_string(),
+                    path: path.to_string(),
+                    fresh_until,
+                },
+            );
+        }
+    }
+}
+
+fn spawn_singleflight_revalidate(
+    st: Arc<EdgeState>,
+    cache_key: String,
+    host: String,
+    path: String,
+) {
+    {
+        let mut inflight = match st.inflight_revalidations.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if !inflight.insert(cache_key.clone()) {
+            return;
+        }
+    }
+    tokio::spawn(async move {
+        let _ = refresh_url_from_upstream(&st, &cache_key, &host, &path).await;
+        if let Ok(mut inflight) = st.inflight_revalidations.lock() {
+            inflight.remove(&cache_key);
+        }
+    });
+}
+
+async fn refresh_url_from_upstream(
+    st: &EdgeState,
+    cache_key: &str,
+    host: &str,
+    path: &str,
+) -> Result<(), String> {
+    let (lb_idx, upstream_addr) = match st.lb.next_healthy() {
+        Some((idx, addr)) => (Some(idx), addr.to_string()),
+        None => (None, "127.0.0.1:8080".to_string()),
+    };
+    let mut upstream = match TcpStream::connect(&upstream_addr).await {
+        Ok(s) => {
+            if let Some(i) = lb_idx {
+                st.lb.report_success(i);
+            }
+            s
+        }
+        Err(e) => {
+            if let Some(i) = lb_idx {
+                st.lb.report_failure(i);
+            }
+            return Err(format!("bg warm connect failed: {e}"));
+        }
+    };
+    let req_host = if host.is_empty() { "localhost" } else { host };
+    let raw_req = format!(
+        "GET {path} HTTP/1.0\r\nHost: {req_host}\r\nUser-Agent: QorWeb-AutoWarmer/0.8\r\nConnection: close\r\n\r\n"
+    );
+    upstream
+        .write_all(raw_req.as_bytes())
+        .await
+        .map_err(|e| format!("bg warm write error: {e}"))?;
+    let mut resp_buf = Vec::with_capacity(32768);
+    let _ = upstream.read_to_end(&mut resp_buf).await;
+    let is_http_200 =
+        resp_buf.starts_with(b"HTTP/1.1 200") || resp_buf.starts_with(b"HTTP/1.0 200");
+    if is_http_200 {
+        if let Some(split_idx) = find_header_end(&resp_buf) {
+            let hdr_text = String::from_utf8_lossy(&resp_buf[..split_idx]).to_ascii_lowercase();
+            let body_slice = &resp_buf[split_idx + 4..];
+            if hdr_text.contains("content-type: text/html")
+                && !body_slice.is_empty()
+                && body_slice.len() <= 2 * 1024 * 1024
+            {
+                if let Ok(body_text) = std::str::from_utf8(body_slice) {
+                    store_fpc_entry(st, cache_key, req_host, path, body_text).await;
+                    st.metrics.fpc_bg_refreshes.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn auto_warmer_loop(st: Arc<EdgeState>) {
+    // Initial proactive warm-up of configured warm_urls
+    if !st.cfg.warm_urls.is_empty() {
+        let default_host = st
+            .cfg
+            .sites
+            .first()
+            .map(|s| s.domain.clone())
+            .unwrap_or_else(|| "localhost".into());
+        let port_suffix = st
+            .cfg
+            .listen_addr
+            .rsplit_once(':')
+            .map(|(_, p)| format!(":{p}"))
+            .unwrap_or_default();
+        let warm_host = format!("{default_host}{port_suffix}");
+        for url in &st.cfg.warm_urls {
+            let path = if url.starts_with('/') {
+                url.clone()
+            } else {
+                format!("/{url}")
+            };
+            let key = format!("qorweb:fpc:{warm_host}:{path}");
+            let _ = refresh_url_from_upstream(&st, &key, &warm_host, &path).await;
+        }
+    }
+
+    if st.cfg.auto_warm_interval_secs == 0 {
+        return;
+    }
+    let mut ticker =
+        tokio::time::interval(Duration::from_secs(st.cfg.auto_warm_interval_secs.max(5)));
+    ticker.tick().await; // skip immediate first tick
+    loop {
+        ticker.tick().await;
+        let now = unix_now_secs();
+        let lead = (st.cfg.fpc_ttl_seconds / 5).max(5);
+        let due: Vec<(String, WarmEntry)> = {
+            let reg = st.warm_registry.read().await;
+            reg.iter()
+                .filter(|(_, e)| now.saturating_add(lead) >= e.fresh_until)
+                .take(8)
+                .map(|(k, e)| (k.clone(), e.clone()))
+                .collect()
+        };
+        for (key, entry) in due {
+            spawn_singleflight_revalidate(Arc::clone(&st), key, entry.host, entry.path);
+        }
+    }
+}
+
+fn build_upstream_http10_request(req_buf: &[u8]) -> Vec<u8> {
+    let Some(hdr_end) = find_header_end(req_buf) else {
+        return req_buf.to_vec();
+    };
+    let head = String::from_utf8_lossy(&req_buf[..hdr_end]);
+    let mut out = String::with_capacity(head.len() + 32);
+    for (idx, line) in head.split("\r\n").enumerate() {
+        if idx == 0 {
+            if let Some(prefix) = line.strip_suffix(" HTTP/1.1") {
+                out.push_str(prefix);
+                out.push_str(" HTTP/1.0\r\n");
+            } else {
+                out.push_str(line);
+                out.push_str("\r\n");
+            }
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("connection:") || lower.starts_with("accept-encoding:") {
+            continue;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    let mut bytes = out.into_bytes();
+    bytes.extend_from_slice(&req_buf[hdr_end + 4..]);
+    bytes
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
