@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod audit;
 mod autopilot;
 mod bootstrap;
 mod config;
@@ -143,6 +144,21 @@ enum Commands {
         /// Path to qorweb.toml
         #[arg(long)]
         config: PathBuf,
+    },
+    /// Run a 4-pillar full-stack audit: Security/WAF, Stress Resilience, System Health & Service Freshness
+    Audit {
+        /// Path to qorweb.toml
+        #[arg(long)]
+        config: PathBuf,
+        /// Concurrent connections for stress burst
+        #[arg(long, default_value_t = 24)]
+        concurrency: usize,
+        /// Total requests for stress burst
+        #[arg(long, default_value_t = 240)]
+        requests: usize,
+        /// Output machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -453,6 +469,40 @@ async fn main() {
                 let _ = bridge
                     .allow_rate_limit("127.0.0.1", cfg.rate_limit_per_min)
                     .await;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        },
+        Commands::Audit {
+            config,
+            concurrency,
+            requests,
+            json,
+        } => match QorWebConfig::load(&config) {
+            Ok(cfg) => {
+                let report = audit::run_full_audit(&cfg, concurrency, requests).await;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                    );
+                } else {
+                    println!(
+                        "=== QorWeb Full-Stack Audit Report (Score: {}/100 | PASS: {} | WARN: {} | FAIL: {}) ===",
+                        report.score, report.passed, report.warnings, report.failed
+                    );
+                    for c in &report.checks {
+                        println!(
+                            "[{:4}] ({:9}) {} — {}",
+                            c.status, c.category, c.name, c.detail
+                        );
+                    }
+                }
+                if report.failed > 0 {
+                    std::process::exit(2);
+                }
             }
             Err(e) => {
                 eprintln!("{e}");
