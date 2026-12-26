@@ -150,6 +150,8 @@ async fn handle_connection(
     let mut auth_header = String::new();
     let mut admin_token_hdr = String::new();
     let mut cookie_header = String::new();
+    let mut accept_header = String::new();
+    let mut upgrade_header = String::new();
     let mut has_session_cookie = false;
 
     for line in req_str.lines().skip(1) {
@@ -165,6 +167,8 @@ async fn handle_connection(
                 "x-real-ip" => client_ip = val.to_string(),
                 "authorization" => auth_header = val.to_string(),
                 "x-qorweb-admin-token" => admin_token_hdr = val.to_string(),
+                "accept" => accept_header = val.to_ascii_lowercase(),
+                "upgrade" => upgrade_header = val.to_ascii_lowercase(),
                 "cookie" => {
                     cookie_header = val.to_string();
                     let lower = val.to_ascii_lowercase();
@@ -352,8 +356,42 @@ async fn handle_connection(
         }
     };
 
-    // Force HTTP/1.0 + Connection: close on upstream so keep-alive/chunked encoding
-    // never stalls read_to_end() or pollutes cached FPC HTML with chunk framing.
+    let _ = upstream.set_nodelay(true);
+
+    // 4b. Pingora-inspired Unbuffered Bypass for SSE (AI chat streaming), WebSockets, and non-cacheable paths:
+    // Streams bytes directly with 0 full-body buffering (O(1) RAM & instant TTFB).
+    if is_streaming_request(path, &accept_header, &upgrade_header) {
+        upstream
+            .write_all(&req_buf)
+            .await
+            .map_err(|e| format!("stream upstream write error: {e}"))?;
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        return Ok(());
+    }
+
+    if !cacheable {
+        let upstream_req = build_upstream_http10_request(&req_buf);
+        upstream
+            .write_all(&upstream_req)
+            .await
+            .map_err(|e| format!("upstream write error: {e}"))?;
+        let mut chunk = [0u8; 16384];
+        loop {
+            match upstream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if client.write_all(&chunk[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        return Ok(());
+    }
+
+    // Force HTTP/1.0 + Connection: close on cacheable upstream requests so keep-alive/chunked
+    // encoding never stalls read_to_end() or pollutes cached FPC HTML with chunk framing.
     let upstream_req = build_upstream_http10_request(&req_buf);
     upstream
         .write_all(&upstream_req)
@@ -380,6 +418,17 @@ async fn handle_connection(
 
     let _ = client.write_all(&resp_buf).await;
     Ok(())
+}
+
+fn is_streaming_request(path: &str, accept_hdr: &str, upgrade_hdr: &str) -> bool {
+    if !upgrade_hdr.is_empty() || accept_hdr.contains("text/event-stream") {
+        return true;
+    }
+    let lower = path.to_ascii_lowercase();
+    lower.contains("/stream")
+        || lower.contains("/sse")
+        || lower.contains("/events")
+        || lower.ends_with("/ws")
 }
 
 fn is_cacheable_path(path: &str) -> bool {
@@ -1122,5 +1171,22 @@ mod tests {
         assert!(is_malicious_request("/../../etc/passwd"));
         assert!(is_malicious_request("/search?q=<script>alert(1)</script>"));
         assert!(!is_malicious_request("/products/winter-boots"));
+    }
+
+    #[test]
+    fn detects_sse_websocket_and_ai_streaming_bypass() {
+        assert!(is_streaming_request("/api/chat", "text/event-stream", ""));
+        assert!(is_streaming_request("/live", "", "websocket"));
+        assert!(is_streaming_request(
+            "/api/v1/ai/stream",
+            "application/json",
+            ""
+        ));
+        assert!(is_streaming_request("/notifications/sse", "*/*", ""));
+        assert!(!is_streaming_request(
+            "/products/winter-boots",
+            "text/html",
+            ""
+        ));
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "qorweb"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "QorWeb — QorKV-native HTTP/3 Edge Reverse Proxy, Zero-PHP Full-Page Cache, WAF, and 1-command Nginx/Apache2 + SSL Controller."
